@@ -1,0 +1,37 @@
+# Call centre over a 24 h cycle: how many callers hang up before an agent
+# answers, and where in the day does it happen?
+#
+# Calls arrive at a rate that follows the day (quiet night, morning ramp,
+# lunch dip, afternoon peak). Agents work in shifts. A caller who finds more
+# than 8 people waiting gets a busy signal. Otherwise they wait for an agent
+# and hang up after an exponential patience (VIP callers are more patient and
+# jump the queue). One call in five needs a specialist afterwards and may give
+# up waiting for one. Agents also make low-priority callbacks between calls.
+#
+# Question it answers: with this shift pattern, what fraction of calls end
+# resolved, abandoned or busy, and how long is the average wait for an answer?
+unit min
+
+resource agent schedule { 0h: 2, 6h: 4, 9h: 9, 13h: 6, 17h: 7, 21h: 2 } repeat 24h
+resource specialist 2
+
+arrive call rate { 0h: 15 per h, 6h: 40 per h, 9h: 90 per h, 13h: 60 per h, 17h: 75 per h, 21h: 20 per h } repeat 24h {
+  if queue(agent) >= 8 { leave busy_signal }
+  set vip = 0
+  branch { 10% { set vip = 1 } }
+  seize agent priority -vip maxwait exp(3 + 5 * vip) { leave abandoned }
+  record speed_of_answer = age
+  delay lognormal(5, 3)
+  release agent
+  branch {
+    20% { use specialist maxwait 10 { leave gave_up_on_specialist } for exp(8) }
+  }
+  leave resolved
+}
+
+# outbound callbacks, always behind real callers
+arrive callback every exp(25) {
+  use agent priority 5 for tri(2, 4, 9)
+}
+
+run 72h warmup 24h reps 500

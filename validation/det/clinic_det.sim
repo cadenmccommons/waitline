@@ -1,0 +1,45 @@
+# Deterministic twin of examples/clinic.sim: every draw replaced by a constant,
+# arrivals at fixed gaps, patient class taken from the arrival time. Used by
+# validation/crosscheck.py to compare against the SimPy model to 1e-9.
+unit min
+resource nurse 1
+resource doctor schedule { 0h: 2, 8h: 4, 16h: 3 } repeat 24h
+
+# gap 12 min before 08:00, 7.7 until 20:00, 15 after (like the rate table)
+arrive walkin every 12 - 4.3 * ((now % 24h) >= 8h) + 7.3 * ((now % 24h) >= 20h) {
+  set k = floor(now * 1.37) % 10
+  if queue(nurse) >= 6 { leave balked }
+  use nurse for 8.3
+  if k == 0 { set acuity = 1 } else if k < 4 { set acuity = 2 } else { set acuity = 3 }
+  goto see_doctor
+}
+
+arrive ambulance every 130.7 {
+  set k = floor(now * 1.37) % 10
+  set acuity = 1
+  goto see_doctor
+}
+
+process see_doctor {
+  if acuity == 1 {
+    seize doctor 2 priority 1
+    record wait_critical = age
+    delay 35.3
+    release doctor 2
+    leave admitted
+  } else if acuity == 2 {
+    seize doctor priority 2
+    record wait_urgent = age
+    delay 25.1
+    release doctor
+    if k % 5 == 0 { leave admitted } else { leave discharged }
+  } else {
+    seize doctor priority 3 maxwait 61.3 { leave lwbs }
+    record wait_minor = age
+    delay 15.7
+    release doctor
+    leave discharged
+  }
+}
+
+run 72h warmup 24h reps 1

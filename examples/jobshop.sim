@@ -1,0 +1,64 @@
+# Job shop with three machine groups, three job types with different routes,
+# random breakdowns, and a rework loop after inspection.
+#
+# Type 1 (50%): lathe -> mill.            Type 2 (30%): mill -> drill -> lathe.
+# Type 3 (20%, rush jobs): drill -> lathe -> mill, ahead of normal jobs.
+# After inspection 15% of jobs fail and go through their route again, at most
+# twice. A breakdown is an arrival that takes a machine ahead of every waiting
+# job (priority -2); the job in progress finishes first.
+#
+# Question it answers: where is the bottleneck, and how much do breakdowns and
+# rework add to the time a job spends in the shop?
+unit min
+
+resource lathe 2
+resource mill 1
+resource drill 1
+
+arrive job every exp(22) {
+  set reworks = 0   # explicit: see validation/simpy.md, finding 1
+  branch {
+    50% { set kind = 1 }
+    30% { set kind = 2 }
+    else { set kind = 3 }
+  }
+  goto route
+}
+
+process route {
+  if kind == 1 {
+    use lathe priority 0 for tri(10, 15, 25)
+    use mill for exp(18)
+  } else if kind == 2 {
+    use mill for exp(10)
+    use drill for uniform(8, 16)
+    use lathe for exp(12)
+  } else {
+    # rush jobs: priority -1, still behind a breakdown at -2
+    use drill priority -1 for exp(12)
+    use lathe priority -1 for tri(8, 12, 20)
+    use mill priority -1 for exp(9)
+  }
+  goto inspect
+}
+
+process inspect {
+  delay 3
+  branch {
+    15% {
+      if reworks < 2 {
+        set reworks = reworks + 1
+        record rework_after = age
+        goto route
+      }
+    }
+  }
+  record shop_time = age
+  leave shipped
+}
+
+arrive lathe_breakdown every exp(600) { use lathe priority -2 for exp(45) }
+arrive mill_breakdown every exp(480) { use mill priority -2 for exp(40) }
+arrive drill_breakdown every exp(720) { use drill priority -2 for exp(30) }
+
+run 10d warmup 1d reps 500

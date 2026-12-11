@@ -1,0 +1,62 @@
+# Emergency department: how many walk-in patients leave without being seen,
+# and does the 2-doctor night shift hold up?
+#
+# Walk-ins queue for one triage nurse (and turn away if the line is long),
+# are sorted into acuity 1 (critical), 2 (urgent) or 3 (minor), then wait for
+# a doctor. Ambulance patients are always acuity 1 and skip triage. Critical
+# patients need a two-doctor team, so they block the queue until two doctors
+# are free. Minor patients give up after waiting too long.
+#
+# Question it answers: how often do patients leave unseen (balked / lwbs), and
+# how long do critical patients wait for a team, with doctors on a 24 h shift
+# pattern (2 at night, 4 by day, 3 in the evening)?
+unit min
+
+resource nurse 1
+resource doctor schedule { 0h: 2, 8h: 4, 16h: 3 } repeat 24h
+
+# walk-ins: quiet night, busy day, medium evening
+arrive walkin rate { 0h: 3 per h, 8h: 7 per h, 20h: 4 per h } repeat 24h {
+  if queue(nurse) >= 6 { leave balked }
+  use nurse for tri(2, 4, 8)
+  branch {
+    10% { set acuity = 1 }
+    30% { set acuity = 2 }
+    else { set acuity = 3 }
+  }
+  goto see_doctor
+}
+
+# ambulances go straight to the doctors
+arrive ambulance every exp(120) {
+  set acuity = 1
+  goto see_doctor
+}
+
+process see_doctor {
+  if acuity == 1 {
+    # trauma team: two doctors at once, ahead of everyone else
+    seize doctor 2 priority 1
+    record wait_critical = age
+    delay lognormal(35, 15)
+    release doctor 2
+    leave admitted
+  } else if acuity == 2 {
+    seize doctor priority 2
+    record wait_urgent = age
+    delay exp(25)
+    release doctor
+    branch {
+      20% { leave admitted }
+      else { leave discharged }
+    }
+  } else {
+    seize doctor priority 3 maxwait exp(90) { leave lwbs }
+    record wait_minor = age
+    delay gamma(2, 7.5)
+    release doctor
+    leave discharged
+  }
+}
+
+run 72h warmup 24h reps 400

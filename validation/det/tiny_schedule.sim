@@ -1,0 +1,8 @@
+# Tiny deterministic check of capacity schedules: capacity falls from 2 to 1
+# at t=10 while two units are busy (both finish), then rises to 3 at t=25.
+unit min
+resource r schedule { 0: 2, 10: 1, 25: 3 }
+arrive j every 3 first 0 limit 12 {
+  use r for 9
+}
+run until done reps 1

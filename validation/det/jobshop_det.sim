@@ -1,0 +1,49 @@
+# Deterministic twin of examples/jobshop.sim: constants for every draw, fixed
+# gaps, job type and rework decision taken from the arrival time.
+unit min
+
+resource lathe 2
+resource mill 1
+resource drill 1
+
+arrive job every 22.7 {
+  set reworks = 0
+  set t = floor(now * 1.37) % 10
+  set kind = 1 + (t >= 5) + (t >= 8)
+  goto route
+}
+
+process route {
+  if kind == 1 {
+    use lathe priority 0 for 15.3
+    use mill for 12.1
+  } else if kind == 2 {
+    use mill for 10.3
+    use drill for 12.4
+    use lathe for 12.2
+  } else {
+    use drill priority -1 for 12.1
+    use lathe priority -1 for 12.7
+    use mill priority -1 for 9.1
+  }
+  goto inspect
+}
+
+process inspect {
+  delay 3
+  if t % 4 == 0 {
+    if reworks < 2 {
+      set reworks = reworks + 1
+      record rework_after = age
+      goto route
+    }
+  }
+  record shop_time = age
+  leave shipped
+}
+
+arrive lathe_breakdown every 603.3 { use lathe priority -2 for 45.1 }
+arrive mill_breakdown every 481.7 { use mill priority -2 for 40.9 }
+arrive drill_breakdown every 723.1 { use drill priority -2 for 30.7 }
+
+run 10d warmup 1d reps 1

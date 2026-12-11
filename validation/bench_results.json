@@ -1,0 +1,74 @@
+{
+ "R": {
+  "M/M/1, utilization 0.9": {
+   "reps": 400,
+   "wl1": 0.3179375680629164,
+   "wln": 0.05534182605333626,
+   "sp": 8.658995240926743,
+   "runs": {
+    "wl1": [
+     0.4499251921661198,
+     0.34772041207179427,
+     0.3179375680629164
+    ],
+    "wln": [
+     0.06012700707651675,
+     0.05725712003186345,
+     0.05534182605333626
+    ],
+    "sp": [
+     9.077689160127193,
+     26.552896877052262,
+     8.658995240926743
+    ]
+   },
+   "wl_events": 5205781,
+   "arrivals": 1798832.0,
+   "simpy_steps": 10805200.0
+  },
+  "clinic.sim": {
+   "reps": 300,
+   "wl1": 0.05277446215040982,
+   "wln": 0.006369469920173287,
+   "sp": 2.016210017958656,
+   "runs": {
+    "wl1": [
+     0.05277446215040982,
+     0.05384360603056848,
+     0.054407065035775304
+    ],
+    "wln": [
+     0.007092913147062063,
+     0.006680656922981143,
+     0.006369469920173287
+    ],
+    "sp": [
+     2.09196821693331,
+     2.016210017958656,
+     2.037380683934316
+    ]
+   },
+   "wl_events": 491909,
+   "arrivals": 81455.0,
+   "simpy_steps": 890300.0
+  }
+ },
+ "cold": {
+  "waitline run examples/coffee.sim --reps 1": 0.0008711779955774546,
+  "python -c \"import simpy\"": 0.04091217403765768,
+  "python validation/bench/coffee.py (import + 1 replication)": 0.04257228004280478,
+  "python -c \"pass\" (interpreter alone)": 0.010693300515413284
+ },
+ "mem": {
+  "waitline --threads 1": 3641344,
+  "waitline (default threads)": 6332416,
+  "SimPy (python mm1.py)": 30867456
+ },
+ "sizes": {
+  "waitline binary": 845392,
+  "venv with only simpy": 203353,
+  "Python installation the venv uses": 110237680,
+  "venv with simpy numpy scipy (the twins)": 178652149
+ },
+ "interp": "~/.local/share/uv/python/cpython-3.13.14-linux-x86_64-gnu"
+}

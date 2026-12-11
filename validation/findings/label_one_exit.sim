@@ -1,0 +1,7 @@
+# Minor doc mismatch, not a simulation error. docs/semantics.md says `left` is
+# reported "in total and per leave label", but with only one reachable exit
+# there is no `job.left.shipped` in the report or JSON (src/engine/report.rs:
+# "empty unless more than one is reachable"). Totals are right.
+unit min
+arrive job every 1 limit 3 { leave shipped }
+run until done reps 1

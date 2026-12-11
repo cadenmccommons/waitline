@@ -1,0 +1,7 @@
+unit min
+arrive a every 10 limit 4 {
+  record x_at_start = x
+  set x = x + 1
+  delay 1
+}
+run until done reps 1
