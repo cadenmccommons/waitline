@@ -361,7 +361,7 @@ fn usage_errors_code_2() {
             "no metric matches",
         ),
         (vec!["docs", "x"], "no arguments"),
-        (vec!["mcp"], "mcp: not built yet"),
+        (vec!["mcp", "x"], "no arguments"),
     ];
     for (args, msg) in cases {
         let o = wl(&args);
