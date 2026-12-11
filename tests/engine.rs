@@ -286,8 +286,9 @@ fn capacity_schedule() {
     close(val(&rep, "R.wait.max"), 6.0);
     close(val(&rep, "w.time_in_system.mean"), 9.0);
     close(val(&rep, "w2.time_in_system.mean"), 7.0);
-    // capacity integral 2*5 + 1*3 + 3*12 = 49; busy 12 + 2 + 2 + 1 = 17
-    close(val(&rep, "R.utilization"), 17.0 / 49.0);
+    // capacity integral 2*5 + 1*3 + 3*12 = 49; busy counts min(busy, capacity): the second
+    // holder finishing after the drop to 1 is not counted, so 10 + 1 + 2 + 2 + 1 = 16
+    close(val(&rep, "R.utilization"), 16.0 / 49.0);
 }
 
 #[test]

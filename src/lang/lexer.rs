@@ -27,14 +27,15 @@ fn is_cont(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
-/// After `N%`, true when the `%` is a percent sign (next token cannot start an operand).
+/// After `N%`, true when the `%` is a percent sign: unless the next token is a number, a name
+/// (other than `and`/`or`) or `(`, which would be the operand of a remainder. `-` and `+` mean percent.
 fn pct_follows(cs: &[char], mut k: usize) -> bool {
     while matches!(cs.get(k), Some(' ' | '\t' | '\r')) {
         k += 1;
     }
     match cs.get(k) {
         None => true,
-        Some(&c) if c.is_ascii_digit() || c == '.' || c == '(' || c == '-' => false,
+        Some(&c) if c.is_ascii_digit() || c == '.' || c == '(' => false,
         Some(&c) if is_start(c) => {
             let mut e = k;
             while cs.get(e).is_some_and(|&c| is_cont(c)) {
@@ -104,15 +105,18 @@ pub fn lex(src: &str, diags: &mut Vec<Diagnostic>) -> Vec<Tok> {
             let text: String = cs[s..i].iter().collect();
             let mut n = text.parse::<f64>().unwrap_or(f64::INFINITY);
             if !n.is_finite() {
-                diags.push(Diagnostic {
-                    severity: Severity::Error,
-                    code: "E002",
-                    message: format!("number `{text}` is too large"),
-                    line,
-                    col,
-                    len: (i - s) as u32,
-                    help: None,
-                });
+                if diags.len() < 1000 {
+                    diags.push(Diagnostic {
+                        severity: Severity::Error,
+                        code: "E002",
+                        message: format!("number `{text}` is too large"),
+                        line,
+                        col,
+                        len: (i - s) as u32,
+                        help: None,
+                        located: true,
+                    });
+                }
                 n = 0.0;
             }
             if cs.get(i) == Some(&'%') && pct_follows(&cs, i + 1) {
@@ -149,15 +153,18 @@ pub fn lex(src: &str, diags: &mut Vec<Diagnostic>) -> Vec<Tok> {
                 ('>', _) => (">", 1),
                 ('=', _) => ("=", 1),
                 _ => {
-                    diags.push(Diagnostic {
-                        severity: Severity::Error,
-                        code: "E001",
-                        message: format!("unexpected character `{c}`"),
-                        line,
-                        col,
-                        len: 1,
-                        help: (c == '!').then(|| "did you mean `!=`?".to_string()),
-                    });
+                    if diags.len() < 1000 {
+                        diags.push(Diagnostic {
+                            severity: Severity::Error,
+                            code: "E001",
+                            message: format!("unexpected character `{c}`"),
+                            line,
+                            col,
+                            len: 1,
+                            help: (c == '!').then(|| "did you mean `!=`?".to_string()),
+                            located: true,
+                        });
+                    }
                     i += 1;
                     col += 1;
                     continue;

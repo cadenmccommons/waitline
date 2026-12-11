@@ -99,8 +99,33 @@ pub struct Name {
 pub struct Ex {
     pub k: ExK,
     pub sp: Sp,
-    /// Tree height, capped at MAX_DEPTH so later passes cannot recurse deeply.
+    /// Nesting height, capped at MAX_DEPTH so later passes cannot recurse deeply. The left
+    /// spine of binary operators does not count: later passes walk it in a loop.
     pub h: u32,
+}
+
+/// Dropping a long operator chain must not recurse once per link.
+impl Drop for Ex {
+    fn drop(&mut self) {
+        fn left(e: &mut Ex) -> Option<Ex> {
+            let sp = e.sp;
+            match &mut e.k {
+                ExK::Bin(_, l, _) => Some(std::mem::replace(
+                    &mut **l,
+                    Ex {
+                        k: ExK::Now,
+                        sp,
+                        h: 1,
+                    },
+                )),
+                _ => None,
+            }
+        }
+        let mut next = left(self);
+        while let Some(mut e) = next {
+            next = left(&mut e);
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -154,9 +179,9 @@ pub enum StepK {
         arms: Vec<(f64, Sp, Vec<Step>)>,
         els: Option<Vec<Step>>,
     },
+    /// `if` and its `else if` arms (span of each `if`, condition, block), then the `else` block.
     If {
-        cond: Ex,
-        then: Vec<Step>,
+        arms: Vec<(Sp, Ex, Vec<Step>)>,
         els: Option<Vec<Step>>,
     },
     Goto(Name),
@@ -325,6 +350,7 @@ impl Parser {
                 col: sp.col,
                 len: sp.len.max(1),
                 help,
+                located: true,
             });
         }
     }
@@ -479,7 +505,7 @@ impl Parser {
         Ok(Ex { k, sp, h })
     }
     fn bin(&mut self, op: BinOp, l: Ex, r: Ex) -> R<Ex> {
-        let (sp, h) = (join(l.sp, r.sp), 1 + l.h.max(r.h));
+        let (sp, h) = (join(l.sp, r.sp), l.h.max(1 + r.h));
         self.mk(ExK::Bin(op, Box::new(l), Box::new(r)), sp, h)
     }
     fn or_(&mut self) -> R<Ex> {
@@ -828,7 +854,7 @@ impl Parser {
             }
             "if" => {
                 self.bump();
-                self.if_rest()?
+                self.if_rest(sp)?
             }
             "branch" => {
                 self.bump();
@@ -848,29 +874,29 @@ impl Parser {
         Ok(Step { k, sp })
     }
 
-    /// After `if`.
-    fn if_rest(&mut self) -> R<StepK> {
-        let cond = self.expr()?;
-        let then = self.block()?;
-        let mut k = self.pos;
-        while matches!(self.tok_at(k).t, T::Nl) {
-            k += 1;
-        }
-        let mut els = None;
-        if matches!(&self.tok_at(k).t, T::Id(w) if w == "else") {
+    /// After `if`; `else if` arms are collected in a loop, so only real nesting counts.
+    fn if_rest(&mut self, mut sp: Sp) -> R<StepK> {
+        let mut arms = Vec::new();
+        loop {
+            let cond = self.expr()?;
+            let then = self.block()?;
+            arms.push((sp, cond, then));
+            let mut k = self.pos;
+            while matches!(self.tok_at(k).t, T::Nl) {
+                k += 1;
+            }
+            if !matches!(&self.tok_at(k).t, T::Id(w) if w == "else") {
+                return Ok(StepK::If { arms, els: None });
+            }
             self.pos = k;
             self.bump();
             if self.is_id("if") {
-                let sp = sp_of(&self.bump());
-                self.enter(true)?;
-                let inner = self.if_rest();
-                self.leave(true);
-                els = Some(vec![Step { k: inner?, sp }]);
+                sp = sp_of(&self.bump());
             } else {
-                els = Some(self.block()?);
+                let els = Some(self.block()?);
+                return Ok(StepK::If { arms, els });
             }
         }
-        Ok(StepK::If { cond, then, els })
     }
 
     fn branch(&mut self, site: u32) -> R<StepK> {
@@ -935,8 +961,8 @@ impl Parser {
         let mut v = Vec::new();
         loop {
             self.skip_seps();
-            if matches!(self.tok().t, T::Eof) {
-                return v;
+            if matches!(self.tok().t, T::Eof) || self.diags.len() >= 1000 {
+                return v; // past the diagnostic cap nothing more is collected
             }
             let before = self.pos;
             if self.is_p("}") {
@@ -1150,8 +1176,17 @@ impl Parser {
                 let (mut warmup, mut reps, mut seed) = (None, None, None);
                 while let T::Id(w) = self.tok().t.clone() {
                     let wsp = self.here();
+                    if until_done && w == "warmup" {
+                        self.err(
+                            wsp,
+                            "E025",
+                            "`warmup` cannot be used with `run until done`".into(),
+                            None,
+                        );
+                        return Err(());
+                    }
                     let slot = match w.as_str() {
-                        "warmup" if !until_done => &mut warmup,
+                        "warmup" => &mut warmup,
                         "reps" => &mut reps,
                         "seed" => &mut seed,
                         _ => break,

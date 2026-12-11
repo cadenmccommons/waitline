@@ -24,6 +24,9 @@ pub struct Diagnostic {
     /// Length of the underlined span, >= 1.
     pub len: u32,
     pub help: Option<String>,
+    /// False for a diagnostic about a command-line override: it has no place in the source and
+    /// is rendered without a snippet (`line` and `col` are then 1).
+    pub located: bool,
 }
 
 /// Ok: the model plus warnings. Err: every diagnostic found (at least one Error), in source order.
@@ -55,6 +58,11 @@ pub fn render(diags: &[Diagnostic], src: &str, filename: &str) -> String {
             Severity::Error => "error",
             Severity::Warning => "warning",
         };
+        if !d.located {
+            let help = d.help.as_ref().map_or(String::new(), |h| format!(" ({h})"));
+            let _ = writeln!(out, "{sev}[{}]: {}{help}", d.code, d.message);
+            continue;
+        }
         let pad = " ".repeat(d.line.to_string().len());
         let text = lines
             .get((d.line as usize).wrapping_sub(1))

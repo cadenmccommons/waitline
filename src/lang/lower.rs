@@ -7,6 +7,10 @@ use crate::ir::{self, Arrivals, BinOp, Capacity, Dist, Expr, Func, Instr, Model,
 
 const PH: Pc = u32::MAX;
 const MAX_INT: f64 = 9007199254740992.0;
+/// Diagnostics kept; past this the compiler stops looking for more.
+const MAX_DIAGS: usize = 2000;
+/// Operator chains up to this long lower to nested `Bin`; longer ones to a flat `Fold`.
+const MAX_NEST: usize = 32;
 
 #[derive(Clone, Copy)]
 enum Kind {
@@ -125,7 +129,7 @@ impl<'a> Lw<'a> {
         msg: String,
         help: Option<String>,
     ) {
-        if self.diags.len() < 2000 {
+        if self.diags.len() < MAX_DIAGS {
             self.diags.push(Diagnostic {
                 severity: sev,
                 code,
@@ -134,6 +138,22 @@ impl<'a> Lw<'a> {
                 col: sp.col,
                 len: sp.len.max(1),
                 help,
+                located: true,
+            });
+        }
+    }
+    /// An error about a command-line override: it has no place in the source (`located` false).
+    fn nowhere(&mut self, code: &'static str, message: String, help: Option<String>) {
+        if !self.full() {
+            self.diags.push(Diagnostic {
+                severity: Severity::Error,
+                code,
+                message,
+                line: 1,
+                col: 1,
+                len: 1,
+                help,
+                located: false,
             });
         }
     }
@@ -145,6 +165,18 @@ impl<'a> Lw<'a> {
     }
     fn warn(&mut self, sp: Sp, code: &'static str, msg: impl Into<String>, help: Option<String>) {
         self.push(Severity::Warning, sp, code, msg.into(), help);
+    }
+
+    fn full(&self) -> bool {
+        self.diags.len() >= MAX_DIAGS
+    }
+    /// `suggest`, skipped once diagnostics are no longer collected.
+    fn hint<'b>(&self, name: &str, cands: impl IntoIterator<Item = &'b str>) -> Option<String> {
+        if self.full() {
+            None
+        } else {
+            suggest(name, cands)
+        }
     }
 
     fn declare(&mut self, n: &Name, k: Kind) {
@@ -209,6 +241,14 @@ impl<'a> Lw<'a> {
     }
     fn count(&mut self, e: &Ex, what: &str, min: f64, code: &'static str, max: f64) -> Option<f64> {
         let v = self.cnum(e)?;
+        if v.fract() == 0.0 && v > max {
+            self.err(
+                e.sp,
+                code,
+                format!("{what} cannot be more than {max} (got {v})"),
+            );
+            return None;
+        }
         let v = self.whole(v, e.sp, what, max)?;
         if v < min {
             self.err(e.sp, code, format!("{what} must be at least {min}"));
@@ -233,7 +273,7 @@ impl<'a> Lw<'a> {
                 None
             }
             None => {
-                let h = suggest(name, self.res_names.iter().map(String::as_str));
+                let h = self.hint(name, self.res_names.iter().map(String::as_str));
                 self.err_h(sp, "E012", format!("unknown resource `{name}`"), h);
                 None
             }
@@ -289,23 +329,7 @@ impl<'a> Lw<'a> {
                     a => Expr::Not(bx(a)),
                 })
             }
-            ExK::Bin(op, a, b) => {
-                let (a, b) = (self.expr(a, m), self.expr(b, m));
-                let (a, b) = (a?, b?);
-                if matches!(op, BinOp::Div | BinOp::Rem) && num(&b) == Some(0.0) {
-                    self.err(e.sp, "E035", "division by zero");
-                    return None;
-                }
-                if let (Some(x), Some(y)) = (num(&a), num(&b)) {
-                    let r = fold_bin(*op, x, y);
-                    if !r.is_finite() {
-                        self.err(e.sp, "E033", "constant expression is not a finite number");
-                        return None;
-                    }
-                    return Some(Expr::Num(r));
-                }
-                Some(Expr::Bin(*op, bx(a), bx(b)))
-            }
+            ExK::Bin(..) => self.bin_chain(e, m),
             ExK::Call { name, args, site } => self.call(e, name, args, *site, m),
             ExK::Pick { entries, site } => {
                 if m == Mode::Let {
@@ -346,6 +370,55 @@ impl<'a> Lw<'a> {
                 })
             }
         }
+    }
+
+    /// A left spine of binary operators, walked in a loop so a long chain does not recurse.
+    fn bin_chain(&mut self, e: &Ex, m: Mode) -> Option<Expr> {
+        let mut spine: Vec<(BinOp, &Ex, &Ex)> = Vec::new();
+        let mut cur = e;
+        while let ExK::Bin(op, l, r) = &cur.k {
+            spine.push((*op, cur, r));
+            cur = l;
+        }
+        let mut base = self.expr(cur, m);
+        let mut steps: Vec<(BinOp, Expr)> = Vec::new();
+        for (op, node, r) in spine.into_iter().rev() {
+            let b = self.expr(r, m); // lowered even after a failure, for its diagnostics
+            let (Some(a), Some(b)) = (base.take(), b) else {
+                continue;
+            };
+            if matches!(op, BinOp::Div | BinOp::Rem) && num(&b) == Some(0.0) {
+                self.err(node.sp, "E035", "division by zero");
+                continue;
+            }
+            match (steps.is_empty(), num(&a), num(&b)) {
+                (true, Some(x), Some(y)) => {
+                    let v = fold_bin(op, x, y);
+                    if v.is_finite() {
+                        base = Some(Expr::Num(v));
+                    } else {
+                        self.err(
+                            node.sp,
+                            "E033",
+                            "constant expression is not a finite number",
+                        );
+                    }
+                }
+                _ => {
+                    steps.push((op, b));
+                    base = Some(a);
+                }
+            }
+        }
+        let base = base?;
+        if steps.len() > MAX_NEST {
+            return Some(Expr::Fold(bx(base), steps));
+        }
+        Some(
+            steps
+                .into_iter()
+                .fold(base, |a, (op, b)| Expr::Bin(op, bx(a), bx(b))),
+        )
     }
 
     fn name_expr(&mut self, s: &str, sp: Sp, m: Mode) -> Option<Expr> {
@@ -399,7 +472,7 @@ impl<'a> Lw<'a> {
                     .iter()
                     .chain(self.attrs.iter())
                     .map(String::as_str);
-                let h = suggest(s, cands);
+                let h = self.hint(s, cands);
                 self.err_h(sp, "E011", format!("unknown name `{s}`"), h);
                 None
             }
@@ -442,7 +515,7 @@ impl<'a> Lw<'a> {
                         None
                     }
                     None => {
-                        let h = suggest(r, self.arr_names.iter().map(String::as_str));
+                        let h = self.hint(r, self.arr_names.iter().map(String::as_str));
                         self.err_h(sp, "E013", format!("unknown arrive `{r}`"), h);
                         None
                     }
@@ -710,7 +783,11 @@ impl<'a> Lw<'a> {
             Op::JumpIfNot { target, .. } => *target == end,
             Op::Branch {
                 arms, otherwise, ..
-            } => *otherwise == end || arms.iter().any(|a| a.1 == end),
+            } => {
+                // with the arms adding up to 100% the `otherwise` path is never taken
+                (*otherwise == end && arms.last().is_none_or(|a| a.0 < 1.0))
+                    || arms.iter().any(|a| a.1 == end)
+            }
             Op::Seize {
                 maxwait: Some(m), ..
             } => m.on_timeout == end,
@@ -823,8 +900,10 @@ impl<'a> Lw<'a> {
                         self.collect_attrs(e);
                     }
                 }
-                StepK::If { then, els, .. } => {
-                    self.collect_attrs(then);
+                StepK::If { arms, els } => {
+                    for a in arms {
+                        self.collect_attrs(&a.2);
+                    }
                     if let Some(e) = els {
                         self.collect_attrs(e);
                     }
@@ -872,6 +951,9 @@ impl<'a> Lw<'a> {
         self.seize_check(ss, top);
         let (mut dead, mut warned) = (false, false);
         for s in ss {
+            if self.full() {
+                return;
+            }
             if dead && !warned {
                 warned = true;
                 self.warn(
@@ -964,7 +1046,7 @@ impl<'a> Lw<'a> {
                         ),
                         None => (
                             format!("unknown process `{}`", n.s),
-                            suggest(&n.s, self.proc_names.iter().map(String::as_str)),
+                            self.hint(&n.s, self.proc_names.iter().map(String::as_str)),
                         ),
                     };
                     self.err_h(n.sp, "E014", m, h);
@@ -986,29 +1068,30 @@ impl<'a> Lw<'a> {
                     self.emit(Op::Leave { exit }, line);
                 }
             }
-            StepK::If { cond, then, els } => {
-                let c = self.expr(cond, Mode::Entity).unwrap_or(Expr::Num(0.0));
-                let j = self.emit(
-                    Op::JumpIfNot {
-                        cond: c,
-                        target: PH,
-                    },
-                    line,
-                );
-                let ts = self.code.len();
-                self.steps(then, false);
-                match els {
-                    None => self.patch(j, self.code.len()),
-                    Some(e) => {
-                        let skip = self
-                            .falls_through(ts)
-                            .then(|| self.emit(Op::Jump(PH), line));
-                        self.patch(j, self.code.len());
-                        self.steps(e, false);
-                        if let Some(sk) = skip {
-                            self.patch(sk, self.code.len());
-                        }
+            StepK::If { arms, els } => {
+                // One pass over the arms: the same code as nesting each `else if` in the last else.
+                let mut jumps = Vec::new();
+                for (k, (sp, cond, then)) in arms.iter().enumerate() {
+                    let c = self.expr(cond, Mode::Entity).unwrap_or(Expr::Num(0.0));
+                    let j = self.emit(
+                        Op::JumpIfNot {
+                            cond: c,
+                            target: PH,
+                        },
+                        sp.line,
+                    );
+                    let ts = self.code.len();
+                    self.steps(then, false);
+                    if (k + 1 < arms.len() || els.is_some()) && self.falls_through(ts) {
+                        jumps.push(self.emit(Op::Jump(PH), sp.line));
                     }
+                    self.patch(j, self.code.len());
+                }
+                if let Some(e) = els {
+                    self.steps(e, false);
+                }
+                for j in jumps {
+                    self.patch(j, self.code.len());
                 }
             }
             StepK::Branch { site, arms, els } => {
@@ -1038,7 +1121,13 @@ impl<'a> Lw<'a> {
                         );
                     }
                     let at = self.code.len();
-                    table.push(((sum / 100.0).min(1.0), at as Pc));
+                    // totals within 1e-9 of 100% leave nothing for `otherwise`
+                    let cum = if sum >= 100.0 - 1e-9 {
+                        1.0
+                    } else {
+                        sum / 100.0
+                    };
+                    table.push((cum, at as Pc));
                     self.steps(body, false);
                     if !(k + 1 == arms.len() && els.is_none()) && self.falls_through(at) {
                         jumps.push(self.emit(Op::Jump(PH), line));
@@ -1196,8 +1285,8 @@ impl<'a> Lw<'a> {
         }
         for (n, _) in overrides {
             if !self.let_names.contains(n) {
-                let h = suggest(n, self.let_names.iter().map(String::as_str));
-                self.err_h(top_sp, "E015", format!("override `{n}` names no `let`"), h);
+                let h = self.hint(n, self.let_names.iter().map(String::as_str));
+                self.nowhere("E015", format!("override `{n}` names no `let`"), h);
             }
         }
         // lets
@@ -1215,10 +1304,10 @@ impl<'a> Lw<'a> {
             let v = match ov {
                 Some(v) if v.is_finite() => Some(v),
                 Some(_) => {
-                    self.err(
-                        top_sp,
+                    self.nowhere(
                         "E028",
                         format!("override `{}` must be a finite number", n.s),
+                        None,
                     );
                     None
                 }
@@ -1370,7 +1459,7 @@ impl<'a> Lw<'a> {
                     }
                     until_done_run = *until_done;
                     let reps_v = match reps {
-                        Some(e) => self.count(e, "`reps`", 1.0, "E027", u32::MAX as f64),
+                        Some(e) => self.count(e, "`reps`", 1.0, "E027", 1_000_000.0),
                         None => Some(100.0),
                     };
                     let seed_v = match seed {

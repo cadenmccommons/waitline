@@ -211,3 +211,271 @@ fn stale_maxwait_timeout_does_not_move_finish_time() {
     let f = r.metrics.iter().find(|m| m.name == "finish_time").unwrap();
     assert_eq!(f.mean, 10.0);
 }
+
+// ---------------------------------------------------------------- audit 2
+
+use waitline::engine::{Budget, Limit, Limits};
+
+fn limited(src: &str, l: Limits, opts: &RunOptions) -> Result<Report, engine::RunError> {
+    engine::run_with(&model(src), opts, &Budget::new(l))
+}
+
+#[test]
+fn reps_above_a_million_is_an_error() {
+    let d = errs("arrive a every 1 limit 1 { delay 1 }\nrun until done reps 4000000000\n");
+    assert!(d.iter().any(|d| d.message.contains("1000000")), "{d:?}");
+    let src = "arrive a every 1 limit 1 { delay 1 }\nrun until done reps 1000000\n";
+    assert!(lang::compile(src, &[]).is_ok());
+    let m = model("arrive a every 1 limit 1 { delay 1 }\nrun until done\n");
+    let e = engine::run(
+        &m,
+        &RunOptions {
+            reps: Some(1_000_001),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(e.message.contains("1000000"), "{}", e.message);
+}
+
+#[test]
+fn stored_values_are_budgeted() {
+    let tight = Limits {
+        max_observations: 200_000,
+        time_limit: None,
+    };
+    // waits and times in system pile up
+    let e = limited(
+        "resource r 1\narrive a every 1 { use r for 0.5 }\nrun 1e12 reps 2\n",
+        tight,
+        &RunOptions::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(e.limit, Some(Limit::Observations { .. })), "{e:?}");
+    // a model that floods the calendar and entity slots
+    let e = limited(
+        "arrive a every 0 first 0 limit 1e12 { delay 1e12 }\nrun until done reps 1\n",
+        tight,
+        &RunOptions::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(e.limit, Some(Limit::Observations { .. })), "{e:?}");
+    // one entity recording in a loop with no delay
+    let e = limited(
+        "process p { record x = 1; goto p }\narrive a every 1 limit 1 { goto p }\nrun until done reps 1\n",
+        Limits {
+            max_observations: 100_000,
+            time_limit: None,
+        },
+        &RunOptions::default(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(e.limit, Some(Limit::Observations { .. })) || e.message.contains("without time"),
+        "{e:?}"
+    );
+}
+
+#[test]
+fn budget_does_not_change_successful_results() {
+    let src = "resource r 1\narrive a every 2 { use r for exp(1.5) }\nrun 5000 reps 8\n";
+    let go = |t: usize| {
+        limited(
+            src,
+            Limits::default(),
+            &RunOptions {
+                threads: Some(t),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    let (a, b) = (go(1), go(4));
+    for (x, y) in a.metrics.iter().zip(&b.metrics) {
+        assert_eq!(x.per_rep.len(), y.per_rep.len());
+        for (p, q) in x.per_rep.iter().zip(&y.per_rep) {
+            assert!(p.to_bits() == q.to_bits(), "{}", x.name);
+        }
+    }
+}
+
+#[test]
+fn wall_clock_limit_stops_a_huge_run() {
+    let t = std::time::Instant::now();
+    let e = limited(
+        "arrive a every 1 { delay 1 }\nrun 1e12 reps 3\n",
+        Limits {
+            max_observations: u64::MAX,
+            time_limit: Some(0.3),
+        },
+        &RunOptions::default(),
+    )
+    .unwrap_err();
+    assert!(t.elapsed().as_secs_f64() < 10.0);
+    match &e.limit {
+        Some(Limit::Time {
+            reps_done, reps, ..
+        }) => assert!(reps_done < reps),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn until_done_window_ends_at_finish_time() {
+    let src = |m: &str| {
+        format!(
+            "resource g 1\nresource r schedule {{ 0: 1, 1: 1 }} repeat 2\n\
+             arrive hold every 0 first 0 limit 1 {{ use g for 5 }}\n\
+             arrive wt every 0 first 1 limit 1 {{ use g maxwait {m} {{ leave }} for 1 }}\n\
+             arrive stk every 0 first 0 limit 1 {{ seize r; seize r; release r; release r }}\n\
+             run until done reps 1\n"
+        )
+    };
+    let (a, b) = (run_timeout_s(src("10")), run_timeout_s(src("1e7")));
+    for r in [&a, &b] {
+        assert_eq!(val(r, "finish_time"), 6.0);
+        assert_eq!(val(r, "stk.wip"), 1.0);
+        assert_eq!(val(r, "r.queue_length.avg"), 1.0);
+        assert_eq!(val(r, "r.utilization"), 1.0);
+    }
+    assert_eq!(a.events, b.events);
+}
+
+fn run_timeout_s(src: String) -> Report {
+    run_timeout(Box::leak(src.into_boxed_str()))
+}
+
+#[test]
+fn utilization_never_exceeds_one() {
+    let r = run(
+        "resource r schedule { 0: 3, 1: 1 }\narrive a every 0 first 0 limit 3 { use r for 10 }\nrun until done reps 1\n",
+    );
+    assert!(
+        val(&r, "r.utilization") <= 1.0 + 1e-12,
+        "{}",
+        val(&r, "r.utilization")
+    );
+    assert!(val(&r, "r.utilization") > 0.99);
+}
+
+#[test]
+fn long_else_if_chain_and_sums_compile() {
+    let arms = "else if x == 7 { delay 1 } ".repeat(63);
+    ok_src(&format!(
+        "arrive a every 1 {{ set x = 1; if x == 0 {{ delay 1 }} {arms} }}\nrun 10\n"
+    ));
+    ok_src(&format!(
+        "let a = 1{}\narrive c every a {{ delay 1 }}\nrun 10\n",
+        " + 1".repeat(64)
+    ));
+    // thousands of links: lowering, folding and dropping must not recurse per link
+    let big = std::thread::Builder::new()
+        .stack_size(1 << 21)
+        .spawn(|| {
+            let arms = "else if x == 7 { delay 1 } ".repeat(5000);
+            let src = format!(
+                "arrive a every 1 {{ set x = 1; if x == 0 {{ delay 1 }} {arms} }}\nrun 10\n"
+            );
+            assert!(lang::compile(&src, &[]).is_ok());
+            let sum = format!(
+                "let a = 1{}\narrive c every a {{ delay 1 }}\nrun 10\n",
+                " + 1".repeat(50_000)
+            );
+            let (m, _) = lang::compile(&sum, &[]).unwrap();
+            assert_eq!(m.params[0].1, 50_001.0);
+            // not constant: stays a flat chain in the model, evaluated and dropped without recursion
+            let sum = format!(
+                "arrive c every 1 {{ set x = 1; set y = x{}; record y = y }}\nrun 3 reps 1\n",
+                " + x".repeat(50_000)
+            );
+            let m = lang::compile(&sum, &[]).unwrap().0;
+            let r = engine::run(&m, &RunOptions::default()).unwrap();
+            assert_eq!(val(&r, "y.mean"), 50_001.0);
+        })
+        .unwrap();
+    big.join().unwrap();
+}
+
+fn ok_src(src: &str) {
+    if let Err(d) = lang::compile(src, &[]) {
+        panic!("{}", lang::render(&d, src, "t.sim"));
+    }
+}
+
+#[test]
+fn percent_is_percent_before_a_minus() {
+    let v = |e: &str| {
+        let src = format!("let x = {e}\narrive a every x {{ delay 1 }}\nrun 10\n");
+        lang::compile(&src, &[]).unwrap().0.params[0].1
+    };
+    assert!((v("50% - 10%") - 0.4).abs() < 1e-12);
+    assert!((v("50% + 10%") - 0.6).abs() < 1e-12);
+    assert_eq!(v("50 % 3"), 2.0);
+    assert_eq!(v("50 % (-3)"), 2.0);
+    assert!((v("50%*2") - 1.0).abs() < 1e-12);
+}
+
+#[test]
+fn branch_totalling_100_has_no_fall_through() {
+    let src = "arrive a every 1 {\n use r maxwait 3 { branch { 60% { leave x } 40% { leave y } } } for 1\n}\nresource r 1\nrun 20 reps 2\n";
+    ok_src(src);
+    let r = run("arrive a every 1 { branch { 60% { leave x } 40% { leave y } } }\nrun 20 reps 2\n");
+    assert!(r.metric("a.left.done").is_none(), "phantom done label");
+    assert!(r.metric("a.left.x").is_some());
+    // 99.9999999999% is the same within the compiler's tolerance
+    ok_src(
+        "arrive a every 1 {\n use r maxwait 3 { branch { 33.3333333333% { leave x } 33.3333333333% { leave y } 33.3333333334% { leave } } } for 1\n}\nresource r 1\nrun 20\n",
+    );
+    // under 100% it can still fall through, so the block is rejected
+    assert!(lang::compile("arrive a every 1 {\n use r maxwait 3 { branch { 60% { leave x } 30% { leave y } } } for 1\n}\nresource r 1\nrun 20\n", &[]).is_err());
+}
+
+#[test]
+fn zero_rate_stretch_is_skipped() {
+    let r = run_timeout("arrive a rate { 0: 0, 1e9: 2 } { delay 1 }\nrun 1000000100 reps 1\n");
+    assert!(val(&r, "a.arrived") > 100.0);
+}
+
+#[test]
+fn trace_from_does_not_scan_the_queue_per_event() {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let m = model("resource r 1\narrive a every 0.005 { use r for 1e9 }\nrun 800 reps 1\n");
+        let t = engine::trace(
+            &m,
+            &TraceOptions {
+                seed: None,
+                rep: 0,
+                limit: 10,
+                from: 1e9,
+            },
+        );
+        let _ = tx.send(t.map(|v| v.len()));
+    });
+    let n = rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("trace --from scanned the queue for every event");
+    assert_eq!(n.unwrap(), 0);
+}
+
+#[test]
+fn diagnostics_past_the_cap_are_cheap() {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut src = String::new();
+        for i in 0..3000 {
+            src += &format!("let name{i} = {i}\n");
+        }
+        src += "arrive a every 1 {\n";
+        for i in 0..40_000 {
+            src += &format!("  delay nme{i}\n");
+        }
+        src += "}\nrun 10\n";
+        let t = std::time::Instant::now();
+        let d = lang::compile(&src, &[]).unwrap_err();
+        let _ = tx.send((d.len(), t.elapsed().as_secs_f64()));
+    });
+    let (n, secs) = rx.recv_timeout(Duration::from_secs(60)).expect("too slow");
+    assert!(n <= 2001, "{n}");
+    assert!(secs < 5.0, "{secs}");
+}

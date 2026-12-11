@@ -34,7 +34,9 @@ fn reachable_exits(m: &Model, entry: Pc) -> Vec<u16> {
                 arms, otherwise, ..
             } => {
                 stack.extend(arms.iter().map(|a| a.1));
-                stack.push(*otherwise);
+                if arms.last().is_none_or(|a| a.0 < 1.0) {
+                    stack.push(*otherwise); // else the arms add up to 100% and it is never taken
+                }
             }
             Op::JumpIfNot { target, .. } => {
                 stack.push(pc + 1);
@@ -107,7 +109,7 @@ pub fn build(m: &Model, layout: &Layout, reps: &[RepOut], seed: u64, nreps: u32)
         RunSpec::For { length, warmup, .. } => (Some(*length), *warmup),
         RunSpec::UntilDone { .. } => (None, 0.0),
     };
-    let metrics = layout
+    let metrics: Vec<Metric> = layout
         .names
         .iter()
         .enumerate()
@@ -196,6 +198,11 @@ pub fn build(m: &Model, layout: &Layout, reps: &[RepOut], seed: u64, nreps: u32)
             line: None,
         });
     }
+    let index = metrics
+        .iter()
+        .enumerate()
+        .map(|(i, m): (usize, &Metric)| (m.name.clone(), i))
+        .collect();
     Report {
         unit: m.unit.name(),
         reps: nreps,
@@ -205,6 +212,7 @@ pub fn build(m: &Model, layout: &Layout, reps: &[RepOut], seed: u64, nreps: u32)
         events: reps.iter().map(|r| r.events).sum(),
         metrics,
         warnings,
+        index,
     }
 }
 
@@ -253,6 +261,7 @@ pub fn compare(base: &Report, other: &Report) -> Vec<MetricDiff> {
             diff,
             half_width,
             distinguishable: half_width.is_some_and(|h| diff.abs() > h),
+            n: n as u32,
         });
     }
     out

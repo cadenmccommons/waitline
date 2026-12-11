@@ -92,8 +92,12 @@ fn doc_blocks_with_run_compile() {
     let blocks: Vec<String> = doc_blocks().into_iter().filter(|b| has_run(b)).collect();
     assert!(blocks.len() >= 2, "{}", blocks.len());
     for b in blocks {
-        // the batch recipe uses a resource it does not declare
-        let src = format!("resource packer 2\n{b}");
+        // a recipe may use a resource it does not declare
+        let src = if b.contains("resource packer") {
+            b
+        } else {
+            format!("resource packer 2\n{b}")
+        };
         ok(&src);
     }
 }
@@ -735,7 +739,7 @@ fn e002_syntax() {
     err_at("resource r schedule { 0: 1 2: 3 }\n", "E002", 1, 28);
     err_at("resource r schedule { 0: 1 per h }\n", "E002", 1, 28);
     err_at("run 10 warmup 1 warmup 2\n", "E002", 1, 17);
-    err_at("run until done warmup 3\n", "E002", 1, 16);
+    err_at("run until done warmup 3\n", "E025", 1, 16);
     let d = diags("unit weeks\n");
     assert_eq!((d[0].code, d[0].col), ("E002", 6));
     err_m("branch { 10 { delay 1 } }", "E002", 12);
@@ -750,8 +754,13 @@ fn e002_syntax() {
 fn e003_nesting() {
     let deep = format!("let a = {}1{}\n", "(".repeat(100), ")".repeat(100));
     err_at(&deep, "E003", 1, 73);
-    let chain = format!("let a = 1{}\n", " + 1".repeat(100));
-    assert!(diags(&chain).iter().any(|d| d.code == "E003"));
+    // a flat chain is not nesting; only the right-hand side nests
+    ok(&format!(
+        "let a = 1{}\nresource r a\narrive c every 1 {{ use r for 1 }}\nrun 1\n",
+        " + 1".repeat(100)
+    ));
+    let right = format!("let a = {}1{}\n", "1 - (".repeat(100), ")".repeat(100));
+    assert!(diags(&right).iter().any(|d| d.code == "E003"));
     let neg = format!("let a = {}1\n", "-".repeat(1000));
     assert!(diags(&neg).iter().any(|d| d.code == "E003"));
     let blocks = format!(
@@ -764,7 +773,7 @@ fn e003_nesting() {
         "resource r 1\narrive a every 1 {{ if 0 {{ }} {} }}\nrun 1\n",
         "else if 0 { } ".repeat(200)
     );
-    assert!(diags(&elseif).iter().any(|d| d.code == "E003"));
+    ok(&elseif); // an `else if` chain is not nesting
     // 60 nested blocks are fine
     let ok_blocks = format!(
         "resource r 1\narrive a every 1 {{ {}delay 1 {} }}\nrun 1\n",

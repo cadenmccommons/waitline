@@ -31,6 +31,9 @@ const RUN_HELP: &str = "usage: waitline run FILE [options]
                      --chance 'finish_time > 1560' (repeatable)
   --per-rep          with --json: include every replication's value
   --json             machine-readable output
+  --time-limit SECS  stop with exit code 3 after this many wall-clock seconds (default: none)
+  --max-observations N  stop with exit code 3 when more than N values are stored at once
+                     (waits, times in system, records, entities; default 100000000)
 ";
 
 const CHECK_HELP: &str = "usage: waitline check FILE [options]
@@ -47,6 +50,7 @@ const COMPARE_HELP: &str = "usage: waitline compare FILE --vary NAME=V1,V2,... [
   --reps N, --seed N, --threads N, --json   as for run
   --metric NAME      show only this metric, or every metric under this dotted prefix (repeatable)
   --all              show every metric
+  --time-limit SECS, --max-observations N   as for run
 ";
 
 const TRACE_HELP: &str = "usage: waitline trace FILE [options]
@@ -56,6 +60,7 @@ const TRACE_HELP: &str = "usage: waitline trace FILE [options]
   --limit N          maximum events (default 200)
   --from T           skip events before model time T (default 0)
   --json             machine-readable output
+  --time-limit SECS, --max-observations N   as for run
 ";
 
 const SIMPLE_HELP: &str = "usage: waitline docs | waitline mcp\n";
@@ -104,13 +109,19 @@ fn name_value<'a>(flag: &str, v: &'a str) -> Result<(&'a str, &'a str), Outcome>
 }
 
 fn parse_list(v: &str) -> Result<Vec<f64>, Outcome> {
+    const EXACT: i64 = 1 << 53; // beyond this an f64 cannot hold every integer
     let mut out = Vec::new();
     for item in v.split(',') {
         if let Some((a, b)) = item.split_once("..") {
             let (a, b): (i64, i64) = (num("--vary", a)?, num("--vary", b)?);
-            if a > b || b - a > 64 {
+            if a > b || b.checked_sub(a).is_none_or(|w| w > 64) {
                 return Err(usage(format!(
                     "--vary: bad range `{item}` (need A<=B, at most 65 values)"
+                )));
+            }
+            if a < -EXACT || b > EXACT {
+                return Err(usage(format!(
+                    "--vary: range `{item}` is outside -9007199254740992..9007199254740992"
                 )));
             }
             out.extend((a..=b).map(|x| x as f64));
@@ -133,6 +144,8 @@ fn allowed(cmd: &str) -> &'static [&'static str] {
             "--per-rep",
             "--metric=",
             "--chance=",
+            "--time-limit=",
+            "--max-observations=",
         ],
         "check" => &["--set=", "--json"],
         "compare" => &[
@@ -144,9 +157,18 @@ fn allowed(cmd: &str) -> &'static [&'static str] {
             "--json",
             "--metric=",
             "--all",
+            "--time-limit=",
+            "--max-observations=",
         ],
         "trace" => &[
-            "--set=", "--seed=", "--rep=", "--limit=", "--from=", "--json",
+            "--set=",
+            "--seed=",
+            "--rep=",
+            "--limit=",
+            "--from=",
+            "--json",
+            "--time-limit=",
+            "--max-observations=",
         ],
         _ => &[],
     }
@@ -208,6 +230,9 @@ fn parse(cmd: &str, argv: &[String]) -> Result<Args, Outcome> {
                 if r == 0 {
                     return Err(usage("--reps must be at least 1"));
                 }
+                if r > waitline::engine::MAX_REPS {
+                    return Err(usage("--reps must be at most 1000000"));
+                }
                 a.common.reps = Some(r);
             }
             "--seed" => {
@@ -216,6 +241,20 @@ fn parse(cmd: &str, argv: &[String]) -> Result<Args, Outcome> {
                     return Err(usage("--seed must be at most 9007199254740992 (2^53)"));
                 }
                 a.common.seed = Some(v);
+            }
+            "--time-limit" => {
+                let t = finite(flag, &val)?;
+                if t <= 0.0 {
+                    return Err(usage("--time-limit must be greater than 0 seconds"));
+                }
+                a.common.limits.time_limit = Some(t);
+            }
+            "--max-observations" => {
+                let n: u64 = num(flag, &val)?;
+                if n == 0 {
+                    return Err(usage("--max-observations must be at least 1"));
+                }
+                a.common.limits.max_observations = n;
             }
             "--threads" => {
                 let t: usize = num(flag, &val)?;
@@ -242,13 +281,17 @@ fn read_source(a: &Args, cmd: &str) -> Result<(String, String), Outcome> {
     if f == "-" {
         let mut s = String::new();
         std::io::stdin()
+            .take(app::MAX_FILE + 1)
             .read_to_string(&mut s)
             .map_err(|e| usage(format!("cannot read standard input: {e}")))?;
+        if s.len() as u64 > app::MAX_FILE {
+            return Err(usage("standard input is larger than 8 MiB"));
+        }
         return Ok((s, "<stdin>".to_string()));
     }
-    std::fs::read_to_string(f)
+    app::read_model_file(f)
         .map(|s| (s, f.clone()))
-        .map_err(|e| usage(format!("cannot read {f}: {e}")))
+        .map_err(usage)
 }
 
 fn dispatch(args: &[String]) -> Outcome {
@@ -296,12 +339,19 @@ fn dispatch(args: &[String]) -> Outcome {
         if a.vary.is_empty() {
             return usage("`waitline compare` needs at least one --vary NAME=V1,V2,...");
         }
-        let combos: usize = a.vary.iter().map(|v| v.1.len()).product();
-        if combos > 64 {
+        if let Err(m) = app::scenario_count(&a.vary) {
+            return usage(m);
+        }
+        if let Some(i) = (1..a.vary.len()).find(|&i| a.vary[..i].iter().any(|v| v.0 == a.vary[i].0))
+        {
             return usage(format!(
-                "--vary gives {combos} combinations; the limit is 64"
+                "--vary `{}` is given twice; list all its values in one flag",
+                a.vary[i].0
             ));
         }
+    }
+    if a.per_rep && !a.common.json {
+        return usage("--per-rep needs --json");
     }
     let (src, name) = match read_source(&a, cmd) {
         Ok(x) => x,
@@ -319,7 +369,7 @@ fn dispatch(args: &[String]) -> Outcome {
         }
         "check" => app::check(&src, &name, &c.sets, c.json),
         "compare" => app::compare(&src, &name, &a.vary, &a.metrics, a.all, c),
-        _ => app::trace(&src, &name, &c.sets, c.seed, a.rep, a.limit, a.from, c.json),
+        _ => app::trace(&src, &name, c, a.rep, a.limit, a.from),
     }
 }
 

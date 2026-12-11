@@ -1,30 +1,50 @@
 //! One replication: the event calendar, entities, resources and statistics.
 
-use super::TraceEvent;
 use super::dist;
 use super::report::Layout;
 use super::rng::Xoshiro;
 use super::stats::summarize;
+use super::{Budget, TraceEvent};
 use crate::ir::*;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap};
 
+/// A resource limit (not the model) that stopped the run.
+#[derive(Clone, Copy)]
+pub enum Lim {
+    Observations,
+    Time,
+}
+
 pub struct Fail {
     pub msg: String,
     pub line: Option<u32>,
+    pub limit: Option<Lim>,
 }
 pub type Res<T> = Result<T, Box<Fail>>;
 
 fn fail<T>(msg: String) -> Res<T> {
-    Err(Box::new(Fail { msg, line: None }))
+    Err(Box::new(Fail {
+        msg,
+        line: None,
+        limit: None,
+    }))
 }
 fn dr(r: Result<f64, String>) -> Res<f64> {
-    r.map_err(|msg| Box::new(Fail { msg, line: None }))
+    r.map_err(|msg| {
+        Box::new(Fail {
+            msg,
+            line: None,
+            limit: None,
+        })
+    })
 }
 
 const NONE: u32 = u32::MAX;
 const MAX_SAME_TIME: u64 = 1_000_000;
 const MAX_ENTITIES: u64 = 5_000_000;
+/// Events between checks of the wall clock and the stored-value budget.
+const CHECK_MASK: u64 = 0x1FFF;
 const LOOP_MSG: &str =
     "more than 1,000,000 consecutive events without time advancing (a loop with no delay)";
 
@@ -152,8 +172,20 @@ pub struct RepOut {
     pub stuck: Vec<u64>,
 }
 
+/// Accumulators of a `run until done` replication as of its last real event.
+struct Snap {
+    res: Vec<(f64, f64, f64)>,
+    src: Vec<f64>,
+}
+
 pub struct Sim<'a> {
     m: &'a Model,
+    budget: &'a Budget,
+    /// Values this replication has added to the budget (given back on drop).
+    charged: i64,
+    /// `run until done`: accumulators at `last_event`, taken before the first capacity change
+    /// after it (which integrates past the last real event).
+    snap: Option<Box<Snap>>,
     rep: u32,
     rng: Vec<Xoshiro>,
     heap: BinaryHeap<Event>,
@@ -205,6 +237,24 @@ fn table_at(t: &Table, time: f64) -> f64 {
     t.points[i.saturating_sub(1)].1
 }
 
+/// Time of the first table point after `time` (the start of the next period counts), if later.
+fn next_point(t: &Table, time: f64) -> Option<f64> {
+    let (base, tt) = match t.period {
+        Some(p) if p > 0.0 => {
+            let tt = libm::fmod(time, p);
+            (time - tt, tt)
+        }
+        _ => (0.0, time),
+    };
+    let i = t.points.partition_point(|p| p.0 <= tt);
+    let next = match (t.points.get(i), t.period) {
+        (Some(p), _) => base + p.0,
+        (None, Some(p)) => base + p,
+        (None, None) => return None,
+    };
+    (next > time).then_some(next)
+}
+
 pub fn fnum(x: f64) -> String {
     if !x.is_finite() {
         return format!("{x}");
@@ -221,7 +271,13 @@ pub fn fnum(x: f64) -> String {
 }
 
 impl<'a> Sim<'a> {
-    pub fn new(m: &'a Model, rep: u32, seed: u64, trace: Option<(usize, f64)>) -> Sim<'a> {
+    pub fn new(
+        m: &'a Model,
+        rep: u32,
+        seed: u64,
+        trace: Option<(usize, f64)>,
+        budget: &'a Budget,
+    ) -> Sim<'a> {
         let (length, warmup, until_done) = match &m.run {
             RunSpec::For { length, warmup, .. } => (*length, *warmup, false),
             RunSpec::UntilDone { .. } => (f64::INFINITY, 0.0, true),
@@ -277,6 +333,9 @@ impl<'a> Sim<'a> {
             .collect();
         Sim {
             m,
+            budget,
+            charged: 0,
+            snap: None,
             rep,
             rng: (0..m.sites.len() as u32)
                 .map(|s| Xoshiro::for_site(seed, rep, s))
@@ -334,6 +393,14 @@ impl<'a> Sim<'a> {
 
     // ---------------------------------------------------------------- trace
 
+    /// True when the next trace event would be kept; callers build the text only then.
+    #[inline]
+    fn logging(&self) -> bool {
+        self.trace
+            .as_ref()
+            .is_some_and(|t| t.out.len() < t.limit && self.now >= t.from)
+    }
+
     fn tlog(&mut self, ent: u32, line: u32, what: String) {
         let (id, source) = if ent == NONE {
             (0, 0)
@@ -384,7 +451,7 @@ impl<'a> Sim<'a> {
         let rs = &mut self.res[r];
         let dt = now - rs.last;
         if dt > 0.0 {
-            rs.busy_int += rs.busy as f64 * dt;
+            rs.busy_int += rs.busy.min(rs.cap) as f64 * dt;
             rs.cap_int += rs.cap as f64 * dt;
             rs.q_int += rs.qlen as f64 * dt;
         }
@@ -486,49 +553,14 @@ impl<'a> Sim<'a> {
             Expr::Not(x) => (self.eval(x, ent)? == 0.0) as u8 as f64,
             Expr::Bin(op, a, b) => {
                 let x = self.eval(a, ent)?;
-                match op {
-                    BinOp::And => {
-                        if x == 0.0 {
-                            0.0
-                        } else {
-                            (self.eval(b, ent)? != 0.0) as u8 as f64
-                        }
-                    }
-                    BinOp::Or => {
-                        if x != 0.0 {
-                            1.0
-                        } else {
-                            (self.eval(b, ent)? != 0.0) as u8 as f64
-                        }
-                    }
-                    _ => {
-                        let y = self.eval(b, ent)?;
-                        match op {
-                            BinOp::Add => x + y,
-                            BinOp::Sub => x - y,
-                            BinOp::Mul => x * y,
-                            BinOp::Div => {
-                                if y == 0.0 {
-                                    return fail("division by zero".to_string());
-                                }
-                                x / y
-                            }
-                            BinOp::Rem => {
-                                if y == 0.0 {
-                                    return fail("remainder by zero".to_string());
-                                }
-                                libm::fmod(x, y)
-                            }
-                            BinOp::Lt => (x < y) as u8 as f64,
-                            BinOp::Le => (x <= y) as u8 as f64,
-                            BinOp::Gt => (x > y) as u8 as f64,
-                            BinOp::Ge => (x >= y) as u8 as f64,
-                            BinOp::Eq => (x == y) as u8 as f64,
-                            BinOp::Ne => (x != y) as u8 as f64,
-                            BinOp::And | BinOp::Or => unreachable_zero(),
-                        }
-                    }
+                self.bin(*op, x, b, ent)?
+            }
+            Expr::Fold(first, rest) => {
+                let mut x = self.eval(first, ent)?;
+                for (op, b) in rest {
+                    x = self.bin(*op, x, b, ent)?;
                 }
+                x
             }
             Expr::Call(f, args) => {
                 if args.is_empty() {
@@ -556,6 +588,54 @@ impl<'a> Sim<'a> {
                 }
             }
             Expr::Draw { site, dist } => self.draw(*site as usize, dist, ent)?,
+        })
+    }
+
+    /// `x op b`, with `b` evaluated only when the operator needs it.
+    #[inline(always)]
+    fn bin(&mut self, op: BinOp, x: f64, b: &Expr, ent: u32) -> Res<f64> {
+        Ok(match op {
+            BinOp::And => {
+                if x == 0.0 {
+                    0.0
+                } else {
+                    (self.eval(b, ent)? != 0.0) as u8 as f64
+                }
+            }
+            BinOp::Or => {
+                if x != 0.0 {
+                    1.0
+                } else {
+                    (self.eval(b, ent)? != 0.0) as u8 as f64
+                }
+            }
+            _ => {
+                let y = self.eval(b, ent)?;
+                match op {
+                    BinOp::Add => x + y,
+                    BinOp::Sub => x - y,
+                    BinOp::Mul => x * y,
+                    BinOp::Div => {
+                        if y == 0.0 {
+                            return fail("division by zero".to_string());
+                        }
+                        x / y
+                    }
+                    BinOp::Rem => {
+                        if y == 0.0 {
+                            return fail("remainder by zero".to_string());
+                        }
+                        libm::fmod(x, y)
+                    }
+                    BinOp::Lt => (x < y) as u8 as f64,
+                    BinOp::Le => (x <= y) as u8 as f64,
+                    BinOp::Gt => (x > y) as u8 as f64,
+                    BinOp::Ge => (x >= y) as u8 as f64,
+                    BinOp::Eq => (x == y) as u8 as f64,
+                    BinOp::Ne => (x != y) as u8 as f64,
+                    BinOp::And | BinOp::Or => unreachable_zero(),
+                }
+            }
         })
     }
 
@@ -625,6 +705,18 @@ impl<'a> Sim<'a> {
             if table.period.is_none() && t >= last_t && last_r <= 0.0 {
                 return None;
             }
+            // In a zero-rate stretch jump to its end instead of drawing candidates through it
+            // (measured: a 1e9-long zero stretch cost 1e9 * lmax draws). Tables without a zero
+            // stretch never take this branch, so their draws are unchanged.
+            if table_at(table, t) <= 0.0
+                && let Some(next) = next_point(table, t)
+            {
+                if next > until || next >= self.length {
+                    return None;
+                }
+                t = next;
+                continue;
+            }
             let rng = &mut self.rng[*site as usize];
             t += -libm::log(1.0 - rng.uniform()) / lmax;
             let u2 = rng.uniform();
@@ -687,6 +779,7 @@ impl<'a> Sim<'a> {
                 msg: "more than 5,000,000 entities in the system at once (an overloaded model)"
                     .to_string(),
                 line: Some(line),
+                limit: None,
             }));
         }
         let id = self.next_id;
@@ -729,7 +822,7 @@ impl<'a> Sim<'a> {
         self.src[s].live += 1;
         self.src[s].arrived += 1;
         self.live_total += 1;
-        if self.trace.is_some() {
+        if self.logging() {
             self.tlog(e, line, "arrive".to_string());
         }
         let entry = self.m.sources[s].entry;
@@ -788,7 +881,7 @@ impl<'a> Sim<'a> {
                     rs.served += 1;
                     rs.wait.push(0.0);
                     self.held[eu * self.nres + r] += qty;
-                    if self.trace.is_some() {
+                    if self.logging() {
                         let rs = &self.res[r];
                         let w = format!(
                             "seize {} (granted, {} of {} busy)",
@@ -822,7 +915,7 @@ impl<'a> Sim<'a> {
                     seq: id,
                     ent: e,
                 };
-                if self.trace.is_some() {
+                if self.logging() {
                     let rs = &self.res[r];
                     let ahead = rs
                         .heap
@@ -846,7 +939,7 @@ impl<'a> Sim<'a> {
                         self.dequeue(e, r);
                         self.serve(r);
                         self.res[r].reneged += 1;
-                        if self.trace.is_some() {
+                        if self.logging() {
                             let w = format!("gave up waiting for {} after 0", m.resources[r].name);
                             self.tlog(e, line, w);
                         }
@@ -869,7 +962,7 @@ impl<'a> Sim<'a> {
             Op::Delay(x) => {
                 let v = self.eval(x, e)?;
                 let d = self.clamp(v, line, "delay")?;
-                if self.trace.is_some() {
+                if self.logging() {
                     self.tlog(e, line, format!("delay {}", fnum(d)));
                 }
                 self.ents[eu].pc = pc + 1;
@@ -888,7 +981,7 @@ impl<'a> Sim<'a> {
                 self.touch_res(r);
                 self.held[eu * self.nres + r] = h - qty;
                 self.res[r].busy -= qty;
-                if self.trace.is_some() {
+                if self.logging() {
                     self.tlog(e, line, format!("release {}", m.resources[r].name));
                 }
                 self.serve(r);
@@ -898,7 +991,7 @@ impl<'a> Sim<'a> {
                 let v = self.eval(value, e)?;
                 let v = self.finite(v, "attribute value")?;
                 self.attrs[eu * self.nattr + *attr as usize] = v;
-                if self.trace.is_some() {
+                if self.logging() {
                     let w = format!("set {} = {}", m.attrs[*attr as usize], fnum(v));
                     self.tlog(e, line, w);
                 }
@@ -907,8 +1000,12 @@ impl<'a> Sim<'a> {
             Op::Record { record, value } => {
                 let v = self.eval(value, e)?;
                 let v = self.finite(v, "recorded value")?;
-                self.rec[*record as usize].push(v);
-                if self.trace.is_some() {
+                let rec = &mut self.rec[*record as usize];
+                rec.push(v);
+                if rec.len() as u64 & CHECK_MASK == 0 {
+                    self.account()?; // a loop that records many values inside one event
+                }
+                if self.logging() {
                     let w = format!("record {} = {}", m.records[*record as usize], fnum(v));
                     self.tlog(e, line, w);
                 }
@@ -928,7 +1025,7 @@ impl<'a> Sim<'a> {
                         break;
                     }
                 }
-                if self.trace.is_some() {
+                if self.logging() {
                     let tl = m.code.get(target as usize).map_or(0, |i| i.line);
                     self.tlog(e, line, format!("branch -> line {tl}"));
                 }
@@ -953,7 +1050,7 @@ impl<'a> Sim<'a> {
                 if any {
                     *self.held_leave.entry(line).or_insert(0) += 1;
                 }
-                if self.trace.is_some() {
+                if self.logging() {
                     let w = format!("leave {}", m.exits[*exit as usize]);
                     self.tlog(e, line, w);
                 }
@@ -1012,14 +1109,16 @@ impl<'a> Sim<'a> {
             let now = self.now;
             let (q_enter, line) = (self.ents[e].q_enter, self.ents[e].req_line);
             self.ents[e].qseq = 0;
-            self.ents[e].timeout_seq = 0;
+            if std::mem::take(&mut self.ents[e].timeout_seq) != 0 {
+                self.live_events -= 1; // its timeout event is now stale
+            }
             let rs = &mut self.res[r];
             rs.busy += qty;
             rs.qlen -= 1;
             rs.served += 1;
             rs.wait.push(now - q_enter);
             self.held[e * self.nres + r] += qty;
-            if self.trace.is_some() {
+            if self.logging() {
                 let w = format!(
                     "granted {} after {}",
                     self.m.resources[r].name,
@@ -1045,7 +1144,7 @@ impl<'a> Sim<'a> {
         );
         self.dequeue(e, r);
         self.res[r].reneged += 1;
-        if self.trace.is_some() {
+        if self.logging() {
             let w = format!(
                 "gave up waiting for {} after {}",
                 self.m.resources[r].name,
@@ -1063,11 +1162,14 @@ impl<'a> Sim<'a> {
         let Capacity::Schedule(t) = &m.resources[r].capacity else {
             return;
         };
+        if self.until_done && self.snap.is_none() {
+            self.take_snap();
+        }
         self.touch_res(r);
         let old = self.res[r].cap;
         let new = t.points[self.res[r].sidx].1.max(0.0) as u32;
         self.res[r].cap = new;
-        if self.trace.is_some() {
+        if self.logging() {
             let w = format!("capacity {} {} -> {}", m.resources[r].name, old, new);
             self.tlog(NONE, m.resources[r].line, w);
         }
@@ -1131,10 +1233,16 @@ impl<'a> Sim<'a> {
                 break;
             }
             self.heap.pop();
-            if ev.kind != CAPACITY {
+            // A granted request's timeout stopped counting as live when it was granted.
+            if ev.kind != CAPACITY
+                && !(ev.kind == TIMEOUT && self.ents[ev.a as usize].timeout_seq != ev.seq)
+            {
                 self.live_events -= 1;
             }
             self.events += 1;
+            if self.events & CHECK_MASK == 0 {
+                self.checkpoint()?;
+            }
             if !self.warmed && ev.time >= self.warmup {
                 self.advance(self.warmup);
                 self.reset();
@@ -1174,11 +1282,17 @@ impl<'a> Sim<'a> {
             if real {
                 self.last_event = ev.time;
                 self.quiet_since = ev.time;
+                if self.snap.is_some() {
+                    self.snap = None;
+                }
             }
         }
+        self.account()?;
         // finish
-        let end = if self.until_done || self.stop {
+        let end = if self.stop {
             self.now
+        } else if self.until_done {
+            self.last_event // statistics stop at finish_time, not at a trailing capacity change
         } else {
             self.length
         };
@@ -1192,6 +1306,77 @@ impl<'a> Sim<'a> {
                 self.snapshot_mid();
             }
             self.advance(end);
+            if let Some(sn) = self.snap.take() {
+                for (rs, v) in self.res.iter_mut().zip(&sn.res) {
+                    (rs.busy_int, rs.cap_int, rs.q_int) = *v;
+                }
+                for (st, v) in self.src.iter_mut().zip(&sn.src) {
+                    st.wip_int = *v;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Accumulators as they stood at `last_event` (nothing but capacity changes happened since).
+    fn take_snap(&mut self) {
+        let t = self.last_event;
+        let res = self
+            .res
+            .iter()
+            .map(|r| {
+                let dt = (t - r.last).max(0.0);
+                (
+                    r.busy_int + r.busy.min(r.cap) as f64 * dt,
+                    r.cap_int + r.cap as f64 * dt,
+                    r.q_int + r.qlen as f64 * dt,
+                )
+            })
+            .collect();
+        let src = self
+            .src
+            .iter()
+            .map(|s| s.wip_int + s.live as f64 * (t - s.last).max(0.0))
+            .collect();
+        self.snap = Some(Box::new(Snap { res, src }));
+    }
+
+    /// Every `CHECK_MASK + 1` events: the wall-clock limit and the stored-value budget.
+    fn checkpoint(&mut self) -> Res<()> {
+        if self.budget.timed_out() {
+            return Err(Box::new(Fail {
+                msg: "the time limit ran out".to_string(),
+                line: None,
+                limit: Some(Lim::Time),
+            }));
+        }
+        self.account()
+    }
+
+    /// Charge the values this replication holds (observations, entity slots, calendar and queue
+    /// entries, trace lines) to the shared budget; fails when the budget is spent.
+    fn account(&mut self) -> Res<()> {
+        let mut total = self.heap.len() as i64 * 4;
+        total += self
+            .res
+            .iter()
+            .map(|r| r.wait.len() + 4 * r.heap.len())
+            .sum::<usize>() as i64;
+        total += self.src.iter().map(|s| s.tis.len()).sum::<usize>() as i64;
+        total += self.rec.iter().map(Vec::len).sum::<usize>() as i64;
+        total += self.ents.len() as i64 * (8 + self.nattr as i64 + (self.nres as i64 + 1) / 2);
+        if let Some(t) = &self.trace {
+            total += t.out.len() as i64 * 16;
+        }
+        let used = self.budget.add(total - self.charged);
+        self.charged = total;
+        if used > self.budget.max() {
+            return Err(Box::new(Fail {
+                msg: "too many values stored at once (observations, entities and queued events)"
+                    .to_string(),
+                line: None,
+                limit: Some(Lim::Observations),
+            }));
         }
         Ok(())
     }
@@ -1293,4 +1478,10 @@ impl<'a> Sim<'a> {
 #[cold]
 fn unreachable_zero() -> f64 {
     0.0
+}
+
+impl Drop for Sim<'_> {
+    fn drop(&mut self) {
+        self.budget.add(-self.charged);
+    }
 }
