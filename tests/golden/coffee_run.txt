@@ -1,0 +1,11 @@
+waitline 0.1.0 | examples/coffee.sim | run 480 min x 50 reps | warmup 0 | seed 1 | times in min
+params: baristas=1
+
+customer
+  arrived 236.7  left 230.7  in system at end 6  wip 4.434 ±0.6495
+  time in system  mean 8.851 ±1.19  sd 5.629  p50 7.869  p90 16.91  p99 21.61  max 46.47
+
+barista (capacity 1)
+  utilization 0.8813 ±0.01387  queue avg 3.553 ±0.639  queue max 26
+  wait  mean 7.032 ±1.187  sd 5.619  p50 6.03  p90 15.12  p99 19.78  max 45.37
+  served 231.6  reneged 0

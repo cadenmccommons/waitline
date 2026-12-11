@@ -1,0 +1,763 @@
+//! Command layer shared by the CLI and the MCP server: inputs in, text out. No printing, no exit.
+
+use crate::engine::{self, MetricDiff, Report, RunError, RunOptions, TraceOptions};
+use crate::ir::{Capacity, Model, RunSpec};
+use crate::lang::{self, Diagnostic, Severity};
+use serde_json::{Map, Value, json};
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write;
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// `code`: 0 ok, 1 model errors, 2 usage, 3 runtime failure.
+#[derive(Debug, Clone, Default)]
+pub struct Outcome {
+    pub stdout: String,
+    pub stderr: String,
+    pub code: i32,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Common {
+    pub sets: Vec<(String, f64)>,
+    pub reps: Option<u32>,
+    pub seed: Option<u64>,
+    pub threads: Option<usize>,
+    pub json: bool,
+}
+
+pub fn docs() -> &'static str {
+    include_str!("../docs/reference.md")
+}
+
+// ------------------------------------------------------------------ numbers
+
+/// `sig` significant digits; integers print as integers; never scientific; NaN/inf print as `-`.
+fn fmt_sig(x: f64, sig: i32) -> String {
+    if !x.is_finite() {
+        return "-".to_string();
+    }
+    if x == 0.0 {
+        return "0".to_string();
+    }
+    if x.fract() == 0.0 && x.abs() < 1e15 {
+        return format!("{}", x as i64);
+    }
+    let mag = x.abs().log10().floor() as i32;
+    let dec = (sig - 1 - mag).max(0) as usize;
+    let s = format!("{x:.dec$}");
+    let s = if s.contains('.') {
+        s.trim_end_matches('0').trim_end_matches('.')
+    } else {
+        &s
+    };
+    if s == "-0" {
+        "0".to_string()
+    } else {
+        s.to_string()
+    }
+}
+
+fn fmt(x: f64) -> String {
+    fmt_sig(x, 4)
+}
+
+fn jn(x: f64) -> Value {
+    Value::from(x)
+}
+
+fn jo(x: Option<f64>) -> Value {
+    x.map_or(Value::Null, jn)
+}
+
+// ------------------------------------------------------------------ shared
+
+fn run_spec(m: &Model) -> (u32, u64) {
+    match &m.run {
+        RunSpec::For { reps, seed, .. } | RunSpec::UntilDone { reps, seed } => (*reps, *seed),
+    }
+}
+
+fn run_desc(length: Option<f64>, unit: &str, reps: u32) -> String {
+    match length {
+        Some(l) => format!("run {} {unit} x {reps} reps", fmt(l)),
+        None => format!("run until done x {reps} reps"),
+    }
+}
+
+fn diag_json(d: &Diagnostic) -> Value {
+    json!({
+        "severity": match d.severity { Severity::Error => "error", Severity::Warning => "warning" },
+        "code": d.code, "message": d.message, "line": d.line, "col": d.col, "len": d.len,
+        "help": d.help,
+    })
+}
+
+fn diags_json(ds: &[Diagnostic]) -> Value {
+    Value::Array(ds.iter().map(diag_json).collect())
+}
+
+fn params_json(m: &Model) -> Value {
+    Value::Object(m.params.iter().map(|(k, v)| (k.clone(), jn(*v))).collect())
+}
+
+fn warn_json(w: &engine::Warning) -> Value {
+    json!({"kind": w.kind, "message": w.message, "line": w.line})
+}
+
+fn out_json(v: Value) -> Outcome {
+    Outcome {
+        stdout: format!("{v}\n"),
+        ..Outcome::default()
+    }
+}
+
+/// Compile failure: rendered diagnostics (text) or `{"ok": false, ...}` (json). `scenario` names a compare scenario.
+fn compile_err(
+    ds: &[Diagnostic],
+    src: &str,
+    name: &str,
+    json: bool,
+    scenario: Option<(&str, &str)>,
+) -> Outcome {
+    if json {
+        let mut v = json!({"ok": false, "diagnostics": diags_json(ds)});
+        if let Some((l, p)) = scenario {
+            v["scenario"] = json!({"label": l, "params": p});
+        }
+        let mut o = out_json(v);
+        o.code = 1;
+        return o;
+    }
+    let mut e = String::new();
+    if let Some((l, p)) = scenario {
+        let _ = writeln!(e, "scenario {l} ({p}):");
+    }
+    e.push_str(&lang::render(ds, src, name));
+    Outcome {
+        stderr: e,
+        code: 1,
+        ..Outcome::default()
+    }
+}
+
+fn run_err(
+    e: &RunError,
+    src: &str,
+    name: &str,
+    json: bool,
+    scenario: Option<(&str, &str)>,
+) -> Outcome {
+    if json {
+        let mut v = json!({"ok": false, "error": {
+            "message": e.message, "line": e.line, "rep": e.rep, "time": jn(e.time)}});
+        if let Some((l, p)) = scenario {
+            v["scenario"] = json!({"label": l, "params": p});
+        }
+        let mut o = out_json(v);
+        o.code = 3;
+        return o;
+    }
+    let mut s = String::new();
+    if let Some((l, p)) = scenario {
+        let _ = writeln!(s, "scenario {l} ({p}):");
+    }
+    let _ = writeln!(s, "error: {}", e.message);
+    let at = format!("(replication {}, time {})", e.rep, fmt(e.time));
+    match e.line {
+        Some(l) => {
+            let _ = writeln!(s, " --> {name}:{l} {at}");
+            if let Some(t) = src.lines().nth(l as usize - 1) {
+                let _ = writeln!(s, "  | {}", t.trim_end());
+            }
+        }
+        None => {
+            let _ = writeln!(s, " --> {name} {at}");
+        }
+    }
+    Outcome {
+        stderr: s,
+        code: 3,
+        ..Outcome::default()
+    }
+}
+
+fn compile(
+    src: &str,
+    name: &str,
+    sets: &[(String, f64)],
+    json: bool,
+) -> Result<(Model, Vec<Diagnostic>), Outcome> {
+    lang::compile(src, sets).map_err(|d| compile_err(&d, src, name, json, None))
+}
+
+fn warn_text(w: &[Diagnostic], src: &str, name: &str) -> String {
+    lang::render(w, src, name)
+}
+
+fn engine_opts(c: &Common) -> RunOptions {
+    RunOptions {
+        reps: c.reps,
+        seed: c.seed,
+        threads: c.threads,
+    }
+}
+
+// ------------------------------------------------------------------ run
+
+pub fn run(src: &str, name: &str, c: &Common, per_rep: bool) -> Outcome {
+    let (model, warns) = match compile(src, name, &c.sets, c.json) {
+        Ok(x) => x,
+        Err(o) => return o,
+    };
+    let rep = match engine::run(&model, &engine_opts(c)) {
+        Ok(r) => r,
+        Err(e) => return run_err(&e, src, name, c.json, None),
+    };
+    if c.json {
+        let mut metrics = Map::new();
+        for m in &rep.metrics {
+            let mut o = Map::new();
+            o.insert("mean".into(), jn(m.mean));
+            o.insert("half_width".into(), jo(m.half_width));
+            o.insert("min".into(), jn(m.min));
+            o.insert("max".into(), jn(m.max));
+            o.insert("n".into(), json!(m.n));
+            if per_rep {
+                o.insert(
+                    "per_rep".into(),
+                    Value::Array(m.per_rep.iter().map(|x| jn(*x)).collect()),
+                );
+            }
+            metrics.insert(m.name.clone(), Value::Object(o));
+        }
+        let mut v = json!({
+            "waitline": VERSION, "model": name, "unit": rep.unit, "reps": rep.reps,
+            "seed": rep.seed, "length": jo(rep.length), "warmup": jn(rep.warmup),
+            "events": rep.events, "params": params_json(&model),
+            "metrics": metrics,
+            "warnings": rep.warnings.iter().map(warn_json).collect::<Vec<_>>(),
+        });
+        if !warns.is_empty() {
+            v["diagnostics"] = diags_json(&warns);
+        }
+        return out_json(v);
+    }
+    let mut s = format!(
+        "waitline {VERSION} | {name} | {}",
+        run_desc(rep.length, rep.unit, rep.reps)
+    );
+    if rep.length.is_some() {
+        let _ = write!(s, " | warmup {}", fmt(rep.warmup));
+    }
+    let _ = writeln!(s, " | seed {} | times in {}", rep.seed, rep.unit);
+    s.push_str(&text_report(&model, &rep));
+    Outcome {
+        stdout: s,
+        stderr: warn_text(&warns, src, name),
+        code: 0,
+    }
+}
+
+fn text_report(m: &Model, r: &Report) -> String {
+    let mean = |n: &str| r.metric(n).map_or("-".to_string(), |x| fmt(x.mean));
+    let pm = |n: &str| match r.metric(n) {
+        Some(x) => match x.half_width {
+            Some(h) => format!("{} ±{}", fmt(x.mean), fmt(h)),
+            None => fmt(x.mean),
+        },
+        None => "-".to_string(),
+    };
+    let mx = |n: &str| r.metric(n).map_or("-".to_string(), |x| fmt(x.max));
+    let obs = |p: &str| {
+        format!(
+            "mean {}  sd {}  p50 {}  p90 {}  p99 {}  max {}",
+            pm(&format!("{p}.mean")),
+            mean(&format!("{p}.sd")),
+            mean(&format!("{p}.p50")),
+            mean(&format!("{p}.p90")),
+            mean(&format!("{p}.p99")),
+            mx(&format!("{p}.max")),
+        )
+    };
+    let mut s = String::new();
+    if !m.params.is_empty() {
+        let p: Vec<String> = m
+            .params
+            .iter()
+            .map(|(k, v)| format!("{k}={}", fmt(*v)))
+            .collect();
+        let _ = writeln!(s, "params: {}", p.join(" "));
+    }
+    for src in &m.sources {
+        let n = &src.name;
+        let pre = format!("{n}.left.");
+        let labels: Vec<String> = r
+            .metrics
+            .iter()
+            .filter_map(|x| {
+                x.name
+                    .strip_prefix(&pre)
+                    .map(|l| format!("{l} {}", fmt(x.mean)))
+            })
+            .collect();
+        let mut left = mean(&format!("{n}.left"));
+        if !labels.is_empty() {
+            let _ = write!(left, " ({})", labels.join(", "));
+        }
+        let _ = write!(
+            s,
+            "\n{n}\n  arrived {}  left {left}  in system at end {}  wip {}\n  time in system  {}\n",
+            mean(&format!("{n}.arrived")),
+            mean(&format!("{n}.in_system_at_end")),
+            pm(&format!("{n}.wip")),
+            obs(&format!("{n}.time_in_system")),
+        );
+    }
+    for res in &m.resources {
+        let n = &res.name;
+        let cap = match &res.capacity {
+            Capacity::Fixed(c) => c.to_string(),
+            Capacity::Schedule(_) => "scheduled".to_string(),
+        };
+        let _ = write!(
+            s,
+            "\n{n} (capacity {cap})\n  utilization {}  queue avg {}  queue max {}\n  wait  {}\n  served {}  reneged {}\n",
+            pm(&format!("{n}.utilization")),
+            pm(&format!("{n}.queue_length.avg")),
+            mx(&format!("{n}.queue_length.max")),
+            obs(&format!("{n}.wait")),
+            mean(&format!("{n}.served")),
+            mean(&format!("{n}.reneged")),
+        );
+    }
+    if !m.records.is_empty() {
+        s.push_str("\nrecords\n");
+        let w = m.records.iter().map(|x| x.len()).max().unwrap_or(0);
+        for n in &m.records {
+            let _ = writeln!(s, "  {n:w$}  n {}  {}", mean(&format!("{n}.count")), obs(n));
+        }
+    }
+    if let Some(f) = r.metric("finish_time") {
+        let _ = write!(
+            s,
+            "\nfinish time  mean {}  min {}  max {}\n",
+            pm("finish_time"),
+            fmt(f.min),
+            fmt(f.max)
+        );
+    }
+    if !r.warnings.is_empty() {
+        s.push_str("\nwarnings\n");
+        for w in &r.warnings {
+            let _ = writeln!(s, "  {}: {}", w.kind, w.message);
+        }
+    }
+    s
+}
+
+// ------------------------------------------------------------------ check
+
+fn plural(n: usize, one: &str) -> String {
+    format!("{n} {one}{}", if n == 1 { "" } else { "s" })
+}
+
+pub fn check(src: &str, name: &str, sets: &[(String, f64)], json: bool) -> Outcome {
+    let (m, warns) = match compile(src, name, sets, json) {
+        Ok(x) => x,
+        Err(o) => return o,
+    };
+    let (reps, seed) = run_spec(&m);
+    let (length, warmup) = match &m.run {
+        RunSpec::For { length, warmup, .. } => (Some(*length), *warmup),
+        RunSpec::UntilDone { .. } => (None, 0.0),
+    };
+    let unit = m.unit.name();
+    if json {
+        return out_json(json!({
+            "ok": true,
+            "diagnostics": diags_json(&warns),
+            "summary": {
+                "resources": m.resources.len(), "arrivals": m.sources.len(),
+                "processes": m.processes.len(), "steps": m.code.len(),
+                "random_sites": m.sites.len(), "unit": unit, "length": jo(length),
+                "warmup": jn(warmup), "reps": reps, "seed": seed,
+            },
+        }));
+    }
+    Outcome {
+        stdout: format!(
+            "ok: {}, {}, {}, {}, {}, {}\n",
+            plural(m.resources.len(), "resource"),
+            plural(m.sources.len(), "arrival"),
+            plural(m.processes.len(), "process").replace("processs", "processes"),
+            plural(m.code.len(), "step"),
+            plural(m.sites.len(), "random site"),
+            run_desc(length, unit, reps),
+        ),
+        stderr: warn_text(&warns, src, name),
+        code: 0,
+    }
+}
+
+// ------------------------------------------------------------------ trace
+
+#[allow(clippy::too_many_arguments)]
+pub fn trace(
+    src: &str,
+    name: &str,
+    sets: &[(String, f64)],
+    seed: Option<u64>,
+    rep: u32,
+    limit: usize,
+    from: f64,
+    json: bool,
+) -> Outcome {
+    let (m, warns) = match compile(src, name, sets, json) {
+        Ok(x) => x,
+        Err(o) => return o,
+    };
+    let evs = match engine::trace(
+        &m,
+        &TraceOptions {
+            seed,
+            rep,
+            limit,
+            from,
+        },
+    ) {
+        Ok(e) => e,
+        Err(e) => return run_err(&e, src, name, json, None),
+    };
+    let seed = seed.unwrap_or(run_spec(&m).1);
+    let unit = m.unit.name();
+    let ent = |e: &engine::TraceEvent| {
+        (e.entity != 0)
+            .then(|| {
+                m.sources
+                    .get(e.source as usize)
+                    .map(|s| format!("{}#{}", s.name, e.entity))
+            })
+            .flatten()
+    };
+    if json {
+        let events: Vec<Value> = evs
+            .iter()
+            .map(|e| {
+                json!({"time": jn(e.time), "entity": e.entity,
+                    "source": (e.entity != 0).then(|| m.sources.get(e.source as usize).map(|s| s.name.clone())).flatten(),
+                    "line": e.line, "what": e.what})
+            })
+            .collect();
+        let mut v = json!({"waitline": VERSION, "model": name, "unit": unit, "seed": seed,
+            "rep": rep, "events": events});
+        if !warns.is_empty() {
+            v["diagnostics"] = diags_json(&warns);
+        }
+        return out_json(v);
+    }
+    let rows: Vec<(String, String, String)> = evs
+        .iter()
+        .map(|e| {
+            (
+                format!("t={}", fmt_sig(e.time, 6)),
+                ent(e).unwrap_or_else(|| "-".to_string()),
+                format!("L{}", e.line),
+            )
+        })
+        .collect();
+    let w0 = rows.iter().map(|r| r.0.len()).max().unwrap_or(0);
+    let w1 = rows.iter().map(|r| r.1.len()).max().unwrap_or(0);
+    let w2 = rows.iter().map(|r| r.2.len()).max().unwrap_or(0);
+    let mut s = format!(
+        "waitline {VERSION} | {name} | trace replication {rep} | seed {seed} | times in {unit} | {}\n",
+        plural(evs.len(), "event")
+    );
+    for (r, e) in rows.iter().zip(&evs) {
+        let _ = writeln!(s, "{:w0$}  {:w1$}  {:w2$}  {}", r.0, r.1, r.2, e.what);
+    }
+    Outcome {
+        stdout: s,
+        stderr: warn_text(&warns, src, name),
+        code: 0,
+    }
+}
+
+// ------------------------------------------------------------------ compare
+
+fn label(i: usize) -> String {
+    let c = |k: usize| (b'A' + k as u8) as char;
+    if i < 26 {
+        c(i).to_string()
+    } else {
+        format!("{}{}", c(i / 26 - 1), c(i % 26))
+    }
+}
+
+fn is_default(m: &Model, n: &str) -> bool {
+    n == "finish_time"
+        || m.sources.iter().any(|s| {
+            n == format!("{}.time_in_system.mean", s.name)
+                || n == format!("{}.left", s.name)
+                || n.starts_with(&format!("{}.left.", s.name))
+        })
+        || m.resources.iter().any(|r| {
+            ["utilization", "wait.mean", "queue_length.avg"]
+                .iter()
+                .any(|k| n == format!("{}.{k}", r.name))
+        })
+        || m.records.iter().any(|r| n == format!("{r}.mean"))
+}
+
+pub fn compare(
+    src: &str,
+    name: &str,
+    vary: &[(String, Vec<f64>)],
+    metrics: &[String],
+    all: bool,
+    c: &Common,
+) -> Outcome {
+    let mut combos: Vec<Vec<f64>> = vec![vec![]];
+    for (_, vals) in vary {
+        combos = combos
+            .iter()
+            .flat_map(|p| {
+                vals.iter().map(move |v| {
+                    let mut p = p.clone();
+                    p.push(*v);
+                    p
+                })
+            })
+            .collect();
+    }
+    let names: Vec<&String> = vary.iter().map(|v| &v.0).collect();
+    let descs: Vec<String> = combos
+        .iter()
+        .map(|p| {
+            let d: Vec<String> = names
+                .iter()
+                .zip(p)
+                .map(|(n, v)| format!("{n}={}", fmt(*v)))
+                .collect();
+            if d.is_empty() {
+                "no variation".to_string()
+            } else {
+                d.join(" ")
+            }
+        })
+        .collect();
+    let mut models = Vec::new();
+    let mut first_warns = Vec::new();
+    for (i, p) in combos.iter().enumerate() {
+        let mut sets: Vec<(String, f64)> = c
+            .sets
+            .iter()
+            .filter(|(n, _)| !names.contains(&n))
+            .cloned()
+            .collect();
+        sets.extend(names.iter().zip(p).map(|(n, v)| ((*n).clone(), *v)));
+        match lang::compile(src, &sets) {
+            Ok((m, w)) => {
+                if i == 0 {
+                    first_warns = w;
+                }
+                models.push(m);
+            }
+            Err(d) => return compile_err(&d, src, name, c.json, Some((&label(i), &descs[i]))),
+        }
+    }
+    let mut reports = Vec::new();
+    for (i, m) in models.iter().enumerate() {
+        match engine::run(m, &engine_opts(c)) {
+            Ok(r) => reports.push(r),
+            Err(e) => return run_err(&e, src, name, c.json, Some((&label(i), &descs[i]))),
+        }
+    }
+    // Metric selection, union over scenarios in first-seen order.
+    let mut sel: Vec<String> = Vec::new();
+    let mut seen = HashSet::new();
+    for (m, r) in models.iter().zip(&reports) {
+        for x in &r.metrics {
+            let pick = if all {
+                true
+            } else if metrics.is_empty() {
+                is_default(m, &x.name)
+            } else {
+                metrics.iter().any(|q| {
+                    x.name == *q
+                        || x.name
+                            .strip_prefix(q.as_str())
+                            .is_some_and(|t| t.starts_with('.'))
+                })
+            };
+            if pick && seen.insert(x.name.clone()) {
+                sel.push(x.name.clone());
+            }
+        }
+    }
+    for q in metrics {
+        if !all
+            && !sel.iter().any(|n| {
+                n == q
+                    || n.strip_prefix(q.as_str())
+                        .is_some_and(|t| t.starts_with('.'))
+            })
+        {
+            return Outcome {
+                stderr: format!(
+                    "waitline: no metric matches `{q}` (see `waitline run` output for names)\n"
+                ),
+                code: 2,
+                ..Outcome::default()
+            };
+        }
+    }
+    let diffs: Vec<HashMap<String, MetricDiff>> = reports[1..]
+        .iter()
+        .map(|r| {
+            engine::compare(&reports[0], r)
+                .into_iter()
+                .map(|d| (d.name.clone(), d))
+                .collect()
+        })
+        .collect();
+    let mean_of = |i: usize, n: &str| reports[i].metric(n).map(|m| m.mean);
+    let r0 = &reports[0];
+    let warns_all: Vec<(String, &engine::Warning)> = reports
+        .iter()
+        .enumerate()
+        .flat_map(|(i, r)| r.warnings.iter().map(move |w| (label(i), w)))
+        .collect();
+
+    if c.json {
+        let scen: Vec<Value> = models
+            .iter()
+            .enumerate()
+            .map(|(i, m)| json!({"label": label(i), "params": params_json(m)}))
+            .collect();
+        let mets: Vec<Value> = sel
+            .iter()
+            .map(|n| {
+                let values: Vec<Value> = (0..reports.len()).map(|i| jo(mean_of(i, n))).collect();
+                let mut ds = vec![Value::Null];
+                for d in &diffs {
+                    ds.push(d.get(n).map_or(Value::Null, |d| {
+                        json!({"diff": jn(d.diff), "half_width": jo(d.half_width), "distinguishable": d.distinguishable})
+                    }));
+                }
+                json!({"name": n, "values": values, "diffs": ds})
+            })
+            .collect();
+        let mut v = json!({
+            "waitline": VERSION, "model": name, "unit": r0.unit, "reps": r0.reps, "seed": r0.seed,
+            "length": jo(r0.length), "warmup": jn(r0.warmup), "common_random_numbers": true,
+            "scenarios": scen, "metrics": mets,
+            "warnings": warns_all.iter().map(|(l, w)| {
+                let mut o = warn_json(w);
+                o["scenario"] = json!(l);
+                o
+            }).collect::<Vec<_>>(),
+        });
+        if !first_warns.is_empty() {
+            v["diagnostics"] = diags_json(&first_warns);
+        }
+        return out_json(v);
+    }
+
+    let n = reports.len();
+    let mut s = format!(
+        "waitline {VERSION} | {name} | compare {} | {} | seed {} | times in {} | common random numbers\n",
+        plural(n, "scenario"),
+        run_desc(r0.length, r0.unit, r0.reps),
+        r0.seed,
+        r0.unit
+    );
+    for (i, d) in descs.iter().enumerate() {
+        let _ = writeln!(
+            s,
+            "{}: {d}{}",
+            label(i),
+            if i == 0 { " (baseline)" } else { "" }
+        );
+    }
+    let mut head = vec!["metric".to_string()];
+    head.extend((0..n).map(label));
+    head.extend((1..n).map(|i| format!("{}-A", label(i))));
+    let mut rows = vec![head];
+    for m in &sel {
+        let mut r = vec![m.clone()];
+        r.extend((0..n).map(|i| mean_of(i, m).map_or("-".to_string(), fmt)));
+        for d in &diffs {
+            r.push(d.get(m).map_or("-".to_string(), |d| {
+                let mut t = fmt(d.diff);
+                if let Some(h) = d.half_width {
+                    let _ = write!(t, " ±{}", fmt(h));
+                }
+                if d.distinguishable {
+                    t.push_str(" *");
+                }
+                t
+            }));
+        }
+        rows.push(r);
+    }
+    let cols = rows[0].len();
+    let widths: Vec<usize> = (0..cols)
+        .map(|j| rows.iter().map(|r| r[j].chars().count()).max().unwrap_or(0))
+        .collect();
+    s.push('\n');
+    for r in &rows {
+        let line: Vec<String> = r
+            .iter()
+            .enumerate()
+            .map(|(j, t)| format!("{t:w$}", w = widths[j]))
+            .collect();
+        let _ = writeln!(s, "{}", line.join("   ").trim_end());
+    }
+    s.push_str("* difference is distinguishable from 0 at 95% confidence\n");
+    if !warns_all.is_empty() {
+        s.push_str("\nwarnings\n");
+        for (l, w) in &warns_all {
+            let _ = writeln!(s, "  {l}: {}: {}", w.kind, w.message);
+        }
+    }
+    Outcome {
+        stdout: s,
+        stderr: warn_text(&first_warns, src, name),
+        code: 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formatting() {
+        assert_eq!(fmt(9.27312), "9.273");
+        assert_eq!(fmt(233.64), "233.6");
+        assert_eq!(fmt(0.89414), "0.8941");
+        assert_eq!(fmt(4.7100), "4.71");
+        assert_eq!(fmt(1234.56), "1235");
+        assert_eq!(fmt(480.0), "480");
+        assert_eq!(fmt(-37.0), "-37");
+        assert_eq!(fmt(123456789.0), "123456789");
+        assert_eq!(fmt(0.00123456), "0.001235");
+        assert_eq!(fmt(0.000001234), "0.000001234");
+        assert_eq!(fmt(0.99996), "1");
+        assert_eq!(fmt(-7.1304), "-7.13");
+        assert_eq!(fmt(-0.0), "0");
+        assert_eq!(fmt(f64::NAN), "-");
+        assert_eq!(fmt(f64::INFINITY), "-");
+        assert_eq!(fmt_sig(12.345678, 6), "12.3457");
+        assert!(!fmt(1.5e12).contains('e'));
+    }
+
+    #[test]
+    fn labels() {
+        assert_eq!(label(0), "A");
+        assert_eq!(label(25), "Z");
+        assert_eq!(label(26), "AA");
+        assert_eq!(label(63), "BL");
+    }
+}
