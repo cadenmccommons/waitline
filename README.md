@@ -198,9 +198,9 @@ I checked it three ways.
 | M/M/1 priority (Cobham) | wait_lo.mean | 5.71429 | 5.71604 | 0.01266 | yes |
 | 95% CI calibration (400 experiments) | coverage of mean time_in_system | 0.95000 | 0.95000 | 0.02136 | yes |
 
-**SimPy cross-check.** Models with no closed-form answer (`examples/clinic.sim`, `callcenter.sim`, `jobshop.sim`, `warehouse.sim`) were each written a second time in SimPy and compared metric by metric ([validation/simpy.md](validation/simpy.md)). With every distribution replaced by a constant, the two implementations agree to a relative 1e-9 on every metric, and the worst difference was 1.0e-14. With random draws, 1000 replications on each side agree statistically, with the largest absolute t statistic 3.12 against a limit of 3.5. Building the SimPy twins turned up two defects in waitline (an entity inherited attribute values from an earlier one, and a per-label count was missing); both are fixed.
+**SimPy cross-check.** Models with no closed-form answer (`examples/clinic.sim`, `callcenter.sim`, `jobshop.sim`, `warehouse.sim`) were each written a second time in SimPy and compared metric by metric ([validation/simpy.md](validation/simpy.md)). With every distribution replaced by a constant, the two implementations agree to a relative 1e-9 on every metric, and the worst difference was 1.0e-14. With random draws, 1000 replications on each side agree statistically, with the largest absolute t statistic 3.22 against a limit of 3.5 (that metric fell below 1.1 on reruns with fresh seeds and more replications). Building the SimPy twins turned up two defects in waitline (an entity inherited attribute values from an earlier one, and a per-label count was missing); both are fixed.
 
-**Tests and audits.** The test suite has 222 tests plus one ignored, covering the language, the engine, the CLI, the MCP server and the theory cases. Two independent audits were run against the code. Their defects were fixed, each with a regression test in `tests/regress.rs`.
+**Tests and audits.** The test suite has 223 tests, covering the language, the engine, the CLI, the MCP server and the theory cases. Two independent audits were run against the code. Their defects were fixed, each with a regression test in `tests/regress.rs`.
 
 ## Speed and size
 
@@ -208,10 +208,10 @@ One thread of waitline against SimPy, from [validation/bench.md](validation/benc
 
 | Measure | waitline | SimPy |
 |---|---|---|
-| One M/M/1 replication of 8,000,000 time units, wall time | 1.33 s | 34.28 s |
-| Cold start, median of 20 | 0.8 ms (`run examples/coffee.sim --reps 1`) | 39.3 ms (`import simpy`) |
-| Peak memory, M/M/1 400 reps x 5000, one thread | 3.8 MB | 30.9 MB |
-| Size on disk | 1,095,264 bytes (binary) | 110,441,033 bytes (Python plus simpy) |
+| One M/M/1 replication of 8,000,000 time units, wall time | 1.34 s | 34.96 s |
+| Cold start, median of 20 | 0.9 ms (`run examples/coffee.sim --reps 1`) | 39.0 ms (`import simpy`) |
+| Peak memory, M/M/1 400 reps x 5000, one thread | 3.9 MB | 30.5 MB |
+| Size on disk | 1,119,840 bytes (binary) | 110,441,033 bytes (Python plus simpy) |
 
 The wall-time ratio on that long run is 26x. Caveats: the SimPy side is an untuned twin I wrote (the idiomatic minimal M/M/1 program, and a statistics-heavy twin for the clinic), so a hand-tuned SimPy model could be faster. Event counts mean different things in the two tools, so I compare wall time and customers per second, not events per second. Everything was measured on one machine. The table is single thread; waitline uses all cores by default, which is faster still.
 

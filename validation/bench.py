@@ -148,8 +148,9 @@ def main():
     simpy.core.Environment.step = orig
     LONG = dict(length=LONG_LEN, wl_time=tl, wl_events=wl_ev, arrivals=arr, sp_time=tsp, sp_steps=n[0], sp_out=arr_sp.strip())
     print(LONG, flush=True)
-    json.dump(dict(R=R, LONG=LONG, cold=cold, mem=mem, sizes=sizes, interp=str(interp)), open(V / "bench_results.json", "w"), indent=1)
-    write_md(R, cold, mem, sizes, interp, LONG)
+    shown = str(interp).replace(str(Path.home()), "~")  # keep the home path out of published files
+    json.dump(dict(R=R, LONG=LONG, cold=cold, mem=mem, sizes=sizes, interp=shown), open(V / "bench_results.json", "w"), indent=1)
+    write_md(R, cold, mem, sizes, shown, LONG)
 
 
 def write_md(R, cold, mem, sizes, interp, LONG):
