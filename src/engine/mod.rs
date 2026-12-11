@@ -10,7 +10,7 @@ use crate::ir::*;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 pub use report::compare;
-pub use stats::t975;
+pub use stats::{percentile_sorted, t975};
 
 #[derive(Debug, Clone, Default)]
 pub struct RunOptions {

@@ -232,6 +232,16 @@ fn path_argument() {
     assert!(text(&r).contains("cannot read"));
 }
 
+/// Bad arguments are tool results with `isError`, naming the valid arguments.
+fn tool_error(r: &Value) -> String {
+    assert!(r.get("error").is_none(), "{r}");
+    assert_eq!(r["result"]["isError"], true, "{r}");
+    r["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
 #[test]
 fn bad_params() {
     let mut c = spawn();
@@ -248,20 +258,23 @@ fn bad_params() {
         json!({"model": COFFEE, "set": {"a": "x"}}),
         json!({"model": COFFEE, "set": [1]}),
         json!({"model": COFFEE, "bogus": 1}),
+        json!({"model": COFFEE, "chance": "x"}),
+        json!({"model": COFFEE, "metrics": [1]}),
     ] {
-        let r = c.call("run", args.clone());
-        assert_eq!(code(&r), -32602, "{args}: {r}");
+        let t = tool_error(&c.call("run", args.clone()));
+        assert!(
+            t.contains("Valid arguments for `run`") && t.contains("chance"),
+            "{args}: {t}"
+        );
     }
-    let r = c.call("trace", json!({"model": COFFEE, "limit": 10001}));
-    assert_eq!(code(&r), -32602);
-    assert!(r["error"]["message"].as_str().unwrap().contains("limit"));
+    let t = tool_error(&c.call("trace", json!({"model": COFFEE, "limit": 10001})));
+    assert!(t.contains("limit"));
     let many: Vec<u32> = (0..9).collect();
-    let r = c.call(
+    let t = tool_error(&c.call(
         "compare",
         json!({"model": COFFEE, "vary": {"a": many, "b": many}}),
-    );
-    assert_eq!(code(&r), -32602);
-    assert!(r["error"]["message"].as_str().unwrap().contains("64"));
+    ));
+    assert!(t.contains("64"));
     for vary in [
         json!({}),
         json!([1]),
@@ -269,12 +282,11 @@ fn bad_params() {
         json!({"a": []}),
         json!({"a": ["x"]}),
     ] {
-        assert_eq!(
-            code(&c.call("compare", json!({"model": COFFEE, "vary": vary}))),
-            -32602
-        );
+        tool_error(&c.call("compare", json!({"model": COFFEE, "vary": vary})));
     }
-    assert_eq!(code(&c.call("docs", json!({"model": "x"}))), -32602);
+    let t = tool_error(&c.call("docs", json!({"model": "x"})));
+    assert!(t.contains("Valid arguments for `docs`: none"), "{t}");
+    // still protocol errors: unknown tool, structurally invalid params
     assert_eq!(code(&c.call("nope", json!({}))), -32602);
     let r = c.req(json!(9), "tools/call", json!({"arguments": {}}));
     assert_eq!(code(&r), -32602);
@@ -284,6 +296,37 @@ fn bad_params() {
         json!({"name": "docs", "arguments": [1]}),
     );
     assert_eq!(code(&r), -32602);
+}
+
+#[test]
+fn run_chance_and_metrics() {
+    let mut c = spawn();
+    c.init();
+    let r = c.call(
+        "run",
+        json!({"model": COFFEE, "reps": 50, "chance": ["customer.left > 100"], "metrics": ["barista.utilization"]}),
+    );
+    let t = r["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(r["result"].get("isError").is_none(), "{t}");
+    assert!(t.contains("barista.utilization  mean "), "{t}");
+    assert!(t.contains("\nchance\n  customer.left > 100: "), "{t}");
+    let t = tool_error(&c.call("run", json!({"model": COFFEE, "chance": ["nope > 1"]})));
+    assert!(t.contains("did you mean"), "{t}");
+    let t = tool_error(&c.call("run", json!({"model": COFFEE, "metrics": ["nope"]})));
+    assert!(t.contains("did you mean"), "{t}");
+}
+
+#[test]
+fn instructions_are_short_and_name_the_arguments() {
+    let mut c = spawn();
+    let r = c.init();
+    let i = r["result"]["instructions"].as_str().unwrap();
+    assert!(i.len() < 500, "{}", i.len());
+    for w in [
+        "docs", "check", "compare", "set", "vary", "reps", "seed", "chance", "metrics",
+    ] {
+        assert!(i.contains(w), "{w}");
+    }
 }
 
 #[test]

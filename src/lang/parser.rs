@@ -230,6 +230,8 @@ pub struct Parser {
     sites: Vec<u32>,
     edepth: u32,
     bdepth: u32,
+    /// Set when an unclosed `{` was reported; enclosing blocks then stop without further errors.
+    unclosed: bool,
 }
 
 fn sp_of(t: &Tok) -> Sp {
@@ -261,6 +263,7 @@ impl Parser {
             sites: Vec::new(),
             edepth: 0,
             bdepth: 0,
+            unclosed: false,
         }
     }
 
@@ -337,6 +340,23 @@ impl Parser {
         } else {
             self.syntax(&format!("`{s}`"))
         }
+    }
+    /// At a top-level keyword or end of file inside the block opened at `open`: report it once.
+    fn at_block_end(&self) -> bool {
+        matches!(self.tok().t, T::Eof)
+            || matches!(&self.tok().t, T::Id(w)
+                if ["unit", "let", "resource", "arrive", "process", "run"].contains(&w.as_str()))
+    }
+    fn unclosed<X>(&mut self, open: Sp) -> R<X> {
+        let line = self.tok().line;
+        self.err(
+            Sp { len: 1, ..open },
+            "E002",
+            "this `{` is never closed".into(),
+            Some(format!("add `}}` before line {line}")),
+        );
+        self.unclosed = true;
+        Err(())
     }
     fn expect_kw(&mut self, w: &str) -> R<()> {
         if self.is_id(w) {
@@ -679,7 +699,7 @@ impl Parser {
 
     // ---- steps ----
     fn block(&mut self) -> R<Vec<Step>> {
-        self.expect_p("{")?;
+        let open = self.expect_p("{")?;
         self.enter(true)?;
         let mut v = Vec::new();
         let r = loop {
@@ -688,13 +708,16 @@ impl Parser {
                 self.bump();
                 break Ok(v);
             }
-            if matches!(self.tok().t, T::Eof) {
-                break self.syntax("`}`");
+            if self.at_block_end() {
+                break self.unclosed(open);
             }
             let before = self.pos;
             match self.step() {
                 Ok(s) => v.push(s),
                 Err(()) => {
+                    if self.unclosed {
+                        break Err(());
+                    }
                     self.sync();
                     if self.pos == before {
                         self.bump();
@@ -851,12 +874,15 @@ impl Parser {
     }
 
     fn branch(&mut self, site: u32) -> R<StepK> {
-        self.expect_p("{")?;
+        let open = self.expect_p("{")?;
         self.enter(true)?;
         let mut arms = Vec::new();
         let mut els = None;
         let r = loop {
             self.skip_seps();
+            if self.at_block_end() {
+                break self.unclosed(open);
+            }
             match self.tok().t.clone() {
                 T::P("}") => {
                     self.bump();
@@ -886,6 +912,9 @@ impl Parser {
             }
         };
         self.leave(true);
+        if r.is_err() && self.unclosed {
+            return Err(());
+        }
         if r.is_err() {
             // skip to the branch's closing brace so the error does not cascade
             let mut depth = 1;
@@ -919,6 +948,9 @@ impl Parser {
             match self.top() {
                 Ok(t) => v.push(t),
                 Err(()) => {
+                    if std::mem::take(&mut self.unclosed) {
+                        continue; // resume at the keyword that interrupted the block
+                    }
                     self.sync();
                     if self.pos == before {
                         self.bump();

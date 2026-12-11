@@ -726,8 +726,8 @@ fn e002_syntax() {
     err_at(
         "resource r 1\narrive a every 5 { delay 1\nrun 10\n",
         "E002",
-        4,
-        1,
+        2,
+        18,
     );
     err_at("}\n", "E002", 1, 1);
     let d = diags(&m("delya 5"));
@@ -1404,4 +1404,63 @@ fn reports_all_problems_in_one_pass() {
     // syntax errors in several statements are all reported too
     let e = compile("let = 1\nresource\nrun\n", &[]).unwrap_err();
     assert_eq!(e.len(), 3);
+}
+
+// ---- unclosed blocks ----
+
+fn only_error(src: &str) -> Diagnostic {
+    let e = compile(src, &[]).unwrap_err();
+    let errs: Vec<_> = e
+        .into_iter()
+        .filter(|d| d.severity == Severity::Error)
+        .collect();
+    assert_eq!(errs.len(), 1, "{errs:#?}");
+    errs.into_iter().next().unwrap()
+}
+
+#[test]
+fn unclosed_arrive_before_run() {
+    let d = only_error("resource r 1\narrive a every 5 {\n  use r for 1\nrun 100\n");
+    assert_eq!((d.line, d.col), (2, 18));
+    assert_eq!(d.message, "this `{` is never closed");
+    assert_eq!(d.help.as_deref(), Some("add `}` before line 4"));
+}
+
+#[test]
+fn unclosed_branch_arm() {
+    let src = "resource r 1\narrive a every 5 {\n  branch {\n    50% { delay 1 }\n    else { delay 2\nrun 100\n";
+    let d = only_error(src);
+    assert_eq!((d.line, d.col), (5, 10));
+    assert_eq!(d.help.as_deref(), Some("add `}` before line 6"));
+}
+
+#[test]
+fn unclosed_branch_itself() {
+    let d = only_error(
+        "resource r 1\narrive a every 5 {\n  branch {\n    50% { delay 1 }\n}\nrun 100\n",
+    );
+    assert_eq!((d.line, d.col), (2, 18));
+}
+
+#[test]
+fn unclosed_at_end_of_file() {
+    let d = only_error("resource r 1\nrun 100\narrive a every 5 {\n  use r for 1\n");
+    assert_eq!((d.line, d.col), (3, 18));
+    assert!(d.help.unwrap().starts_with("add `}` before line "));
+}
+
+#[test]
+fn parsing_resumes_after_unclosed_block() {
+    // the later `run` is still parsed: its own error is reported as well
+    let e = compile("arrive a every 5 {\n  delay 1\nrun\n", &[]).unwrap_err();
+    assert!(e.iter().any(|d| d.message.contains("never closed")));
+    assert!(e.len() >= 2, "{e:#?}");
+}
+
+#[test]
+fn reference_stays_small() {
+    let doc =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/docs/reference.md")).unwrap();
+    assert!(doc.chars().count() < 9_500, "{}", doc.chars().count());
+    assert!(doc.contains("## Reading the output"));
 }

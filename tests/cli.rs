@@ -109,7 +109,7 @@ fn threads_do_not_change_bytes() {
 fn run_text_shape() {
     let o = wl(&["run", COFFEE, "--reps", "20"]);
     assert_eq!(o.code, 0);
-    assert!(o.out.starts_with("waitline 0.1.0 | examples/coffee.sim | run 480 min x 20 reps | warmup 0 | seed 1 | times in min\nparams: baristas=1\n"));
+    assert!(o.out.starts_with("waitline 0.1.0 | examples/coffee.sim | run 480 min x 20 reps | warmup 0 | seed 1 | times in min | ± = 95% CI\nparams: baristas=1\n"));
     for s in [
         "customer\n",
         "barista (capacity 1)\n",
@@ -512,4 +512,147 @@ fn docs_help_version() {
     let v = wl(&["-V"]);
     assert_eq!(v.out, "waitline 0.1.0\n");
     assert_eq!(wl(&["--version"]).out, v.out);
+}
+
+#[test]
+fn run_metric_selection() {
+    let o = wl(&[
+        "run",
+        COFFEE,
+        "--reps",
+        "20",
+        "--metric",
+        "barista.utilization",
+        "--metric",
+        "customer.left",
+    ]);
+    assert_eq!(o.code, 0, "{}", o.err);
+    let lines: Vec<&str> = o.out.lines().collect();
+    assert_eq!(lines.len(), 3, "{}", o.out);
+    assert!(
+        lines[1].starts_with("barista.utilization  mean ")
+            || lines[2].starts_with("barista.utilization  mean ")
+    );
+    assert!(o.out.contains("  (20 replications)"));
+    let o = wl(&[
+        "run", COFFEE, "--reps", "20", "--metric", "barista", "--json",
+    ]);
+    let v = js(&o);
+    let keys: Vec<&String> = v["metrics"].as_object().unwrap().keys().collect();
+    assert!(
+        !keys.is_empty() && keys.iter().all(|k| k.starts_with("barista.")),
+        "{keys:?}"
+    );
+    for cmd in ["run", "compare"] {
+        let mut a = vec![cmd, COFFEE, "--metric", "barista.utilisation"];
+        if cmd == "compare" {
+            a.extend(["--vary", "baristas=1,2"]);
+        }
+        let o = wl(&a);
+        assert_eq!(o.code, 2);
+        assert!(
+            o.err.contains("did you mean barista.utilization"),
+            "{}",
+            o.err
+        );
+        assert!(o.err.contains("waitline run FILE --json"));
+    }
+}
+
+const BATCH: &str = "resource packer 2
+arrive order every 0 first 0 limit 50 { use packer for uniform(2, 4) }
+run until done reps 200
+";
+
+#[test]
+fn run_chance_text_json_and_spread() {
+    let o = wl_in(
+        &[
+            "run",
+            "-",
+            "--chance",
+            "finish_time > 50",
+            "--chance",
+            "finish_time <= 0",
+        ],
+        Some(BATCH),
+    );
+    assert_eq!(o.code, 0, "{}", o.err);
+    assert!(
+        o.out.contains("\nchance\n  finish_time > 50: "),
+        "{}",
+        o.out
+    );
+    assert!(
+        o.out.contains("  finish_time <= 0: 0 (95% CI 0 to "),
+        "{}",
+        o.out
+    );
+    assert!(o.out.contains(" of 200 replications)"));
+    let l = o
+        .out
+        .lines()
+        .find(|l| l.starts_with("finish time"))
+        .unwrap();
+    for w in [
+        "mean ", " ±", "  p5 ", "  p50 ", "  p95 ", "  min ", "  max ",
+    ] {
+        assert!(l.contains(w), "{l}");
+    }
+    let o = wl_in(
+        &["run", "-", "--json", "--chance", "finish_time>=0"],
+        Some(BATCH),
+    );
+    let v = js(&o);
+    let c = &v["chance"][0];
+    assert_eq!(
+        (c["metric"].as_str(), c["op"].as_str()),
+        (Some("finish_time"), Some(">="))
+    );
+    assert_eq!(
+        (c["count"].as_u64(), c["n"].as_u64()),
+        (Some(200), Some(200))
+    );
+    assert_eq!(c["p"].as_f64(), Some(1.0));
+    assert!(c["low"].as_f64().unwrap() > 0.98 && c["high"].as_f64() == Some(1.0));
+    assert_eq!(c["condition"], "finish_time >= 0");
+    let a = &v["metrics"]["finish_time"]["across_reps"];
+    let (p5, p50, p95) = (
+        a["p5"].as_f64().unwrap(),
+        a["p50"].as_f64().unwrap(),
+        a["p95"].as_f64().unwrap(),
+    );
+    assert!(p5 <= p50 && p50 <= p95 && p5 > 0.0);
+    assert!(
+        v["metrics"]["packer.utilization"]
+            .get("across_reps")
+            .is_none()
+    );
+}
+
+#[test]
+fn chance_usage_errors() {
+    for bad in [
+        "finish_time",
+        "finish_time > x",
+        "> 5",
+        "finish_time = 5",
+        "finish_time > inf",
+    ] {
+        let o = wl_in(&["run", "-", "--chance", bad], Some(BATCH));
+        assert_eq!(o.code, 2, "{bad}");
+        assert!(o.err.contains("METRIC OP VALUE"), "{bad}: {}", o.err);
+    }
+    let o = wl_in(&["run", "-", "--chance", "finish_tim > 5"], Some(BATCH));
+    assert_eq!(o.code, 2);
+    assert!(o.err.contains("did you mean finish_time"), "{}", o.err);
+}
+
+#[test]
+fn help_mentions_new_flags() {
+    let o = wl(&["run", "--help"]);
+    for w in ["--metric", "--chance", "plain number"] {
+        assert!(o.out.contains(w), "{w}");
+    }
+    assert!(wl(&["compare", "--help"]).out.contains("plain numbers"));
 }

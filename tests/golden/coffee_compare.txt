@@ -1,4 +1,4 @@
-waitline 0.1.0 | examples/coffee.sim | compare 2 scenarios | run 480 min x 50 reps | seed 1 | times in min | common random numbers
+waitline 0.1.0 | examples/coffee.sim | compare 2 scenarios | run 480 min x 50 reps | seed 1 | times in min | common random numbers | ± = 95% CI
 A: baristas=1 (baseline)
 B: baristas=2
 

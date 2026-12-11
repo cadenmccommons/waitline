@@ -24,6 +24,10 @@ pub struct Common {
     pub seed: Option<u64>,
     pub threads: Option<usize>,
     pub json: bool,
+    /// `run` only: show just these metrics (exact name or dotted prefix).
+    pub metrics: Vec<String>,
+    /// `run` only: raw `METRIC OP VALUE` conditions.
+    pub chance: Vec<String>,
 }
 
 pub fn docs() -> &'static str {
@@ -203,6 +207,175 @@ fn engine_opts(c: &Common) -> RunOptions {
     }
 }
 
+// ------------------------------------------------------------------ metric names, chance
+
+fn metric_matches(name: &str, q: &str) -> bool {
+    name == q || name.strip_prefix(q).is_some_and(|t| t.starts_with('.'))
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut prev = row[0];
+        row[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let cur = row[j + 1];
+            row[j + 1] = (prev + usize::from(ca != *cb)).min(row[j] + 1).min(cur + 1);
+            prev = cur;
+        }
+    }
+    row[b.len()]
+}
+
+/// Usage error for a metric name that matches nothing, with up to 5 close names.
+fn no_metric<'a>(q: &str, names: impl Iterator<Item = &'a str>) -> Outcome {
+    let lq = q.to_lowercase();
+    let mut c: Vec<(usize, &str)> = names
+        .map(|n| {
+            let ln = n.to_lowercase();
+            let d = if ln.contains(&lq) || lq.contains(&ln) {
+                0
+            } else {
+                edit_distance(&lq, &ln)
+            };
+            (d, n)
+        })
+        .collect();
+    c.sort();
+    c.dedup();
+    let close: Vec<&str> = c.iter().take(5).map(|x| x.1).collect();
+    let mut m = format!("waitline: no metric matches `{q}`");
+    if !close.is_empty() {
+        let _ = write!(m, "; did you mean {}?", close.join(", "));
+    }
+    m.push_str(" `waitline run FILE --json` lists every name.\n");
+    Outcome {
+        stderr: m,
+        code: 2,
+        ..Outcome::default()
+    }
+}
+
+struct Chance {
+    condition: String,
+    metric: String,
+    op: &'static str,
+    value: f64,
+    count: u32,
+    n: u32,
+}
+
+fn chance_usage(raw: &str) -> Outcome {
+    Outcome {
+        stderr: format!(
+            "waitline: bad chance condition `{raw}`; expected 'METRIC OP VALUE' with OP one of < <= > >= and a plain number in the model unit, e.g. 'finish_time > 1560'\n"
+        ),
+        code: 2,
+        ..Outcome::default()
+    }
+}
+
+fn parse_chance(raw: &str, rep: &Report) -> Result<Chance, Outcome> {
+    let bad = || chance_usage(raw);
+    let i = raw.find(['<', '>']).ok_or_else(bad)?;
+    let metric = raw[..i].trim();
+    let two = raw[i + 1..].starts_with('=');
+    let op = match (&raw[i..=i], two) {
+        ("<", false) => "<",
+        ("<", true) => "<=",
+        (_, false) => ">",
+        (_, true) => ">=",
+    };
+    let value: f64 = raw[i + op.len()..].trim().parse().map_err(|_| bad())?;
+    if metric.is_empty() || metric.contains(char::is_whitespace) || !value.is_finite() {
+        return Err(bad());
+    }
+    let Some(m) = rep.metric(metric) else {
+        return Err(no_metric(
+            metric,
+            rep.metrics.iter().map(|m| m.name.as_str()),
+        ));
+    };
+    let vals = m.per_rep.iter().filter(|x| !x.is_nan());
+    let hit = |x: f64| match op {
+        "<" => x < value,
+        "<=" => x <= value,
+        ">" => x > value,
+        _ => x >= value,
+    };
+    let (n, count) = vals.fold((0u32, 0u32), |(n, c), x| (n + 1, c + u32::from(hit(*x))));
+    Ok(Chance {
+        condition: format!("{metric} {op} {}", fmt_sig(value, 12)),
+        metric: metric.to_string(),
+        op,
+        value,
+        count,
+        n,
+    })
+}
+
+/// 95% Wilson score interval for `count` successes in `n` trials.
+pub fn wilson(count: u32, n: u32) -> (f64, f64, f64) {
+    let (k, n) = (f64::from(count), f64::from(n));
+    let z = 1.959963984540054_f64;
+    let p = k / n;
+    let d = 1.0 + z * z / n;
+    let centre = (p + z * z / (2.0 * n)) / d;
+    let half = z * (p * (1.0 - p) / n + z * z / (4.0 * n * n)).sqrt() / d;
+    let lo = if count == 0 {
+        0.0
+    } else {
+        (centre - half).max(0.0)
+    };
+    let hi = if count == n as u32 {
+        1.0
+    } else {
+        (centre + half).min(1.0)
+    };
+    (p, lo, hi)
+}
+
+fn chance_json(c: &Chance) -> Value {
+    if c.n == 0 {
+        return json!({"condition": c.condition, "metric": c.metric, "op": c.op, "value": jn(c.value),
+            "p": Value::Null, "low": Value::Null, "high": Value::Null, "count": 0, "n": 0});
+    }
+    let (p, lo, hi) = wilson(c.count, c.n);
+    json!({"condition": c.condition, "metric": c.metric, "op": c.op, "value": jn(c.value),
+        "p": jn(p), "low": jn(lo), "high": jn(hi), "count": c.count, "n": c.n})
+}
+
+fn chance_text(cs: &[Chance]) -> String {
+    let mut s = String::from("\nchance\n");
+    for c in cs {
+        if c.n == 0 {
+            let _ = writeln!(s, "  {}: no replication has a value", c.condition);
+            continue;
+        }
+        let (p, lo, hi) = wilson(c.count, c.n);
+        let f = |x| fmt_sig(x, 3);
+        let _ = writeln!(
+            s,
+            "  {}: {} (95% CI {} to {}; {} of {} replications)",
+            c.condition,
+            f(p),
+            f(lo),
+            f(hi),
+            c.count,
+            c.n
+        );
+    }
+    s
+}
+
+/// Percentile across the replications that have a value.
+fn across(m: &engine::Metric, q: f64) -> f64 {
+    let mut v: Vec<f64> = m.per_rep.iter().copied().filter(|x| !x.is_nan()).collect();
+    v.sort_by(f64::total_cmp);
+    engine::percentile_sorted(&v, q)
+}
+
 // ------------------------------------------------------------------ run
 
 pub fn run(src: &str, name: &str, c: &Common, per_rep: bool) -> Outcome {
@@ -214,9 +387,20 @@ pub fn run(src: &str, name: &str, c: &Common, per_rep: bool) -> Outcome {
         Ok(r) => r,
         Err(e) => return run_err(&e, src, name, c.json, None),
     };
+    for q in &c.metrics {
+        if !rep.metrics.iter().any(|m| metric_matches(&m.name, q)) {
+            return no_metric(q, rep.metrics.iter().map(|m| m.name.as_str()));
+        }
+    }
+    let chances = match c.chance.iter().map(|q| parse_chance(q, &rep)).collect() {
+        Ok(v) => v,
+        Err(o) => return o,
+    };
+    let chances: Vec<Chance> = chances;
+    let shown = |n: &str| c.metrics.is_empty() || c.metrics.iter().any(|q| metric_matches(n, q));
     if c.json {
         let mut metrics = Map::new();
-        for m in &rep.metrics {
+        for m in rep.metrics.iter().filter(|m| shown(&m.name)) {
             let mut o = Map::new();
             o.insert("mean".into(), jn(m.mean));
             o.insert("half_width".into(), jo(m.half_width));
@@ -229,6 +413,12 @@ pub fn run(src: &str, name: &str, c: &Common, per_rep: bool) -> Outcome {
                     Value::Array(m.per_rep.iter().map(|x| jn(*x)).collect()),
                 );
             }
+            if m.name == "finish_time" {
+                o.insert(
+                    "across_reps".into(),
+                    json!({"p5": jn(across(m, 0.05)), "p50": jn(across(m, 0.5)), "p95": jn(across(m, 0.95))}),
+                );
+            }
             metrics.insert(m.name.clone(), Value::Object(o));
         }
         let mut v = json!({
@@ -238,6 +428,9 @@ pub fn run(src: &str, name: &str, c: &Common, per_rep: bool) -> Outcome {
             "metrics": metrics,
             "warnings": rep.warnings.iter().map(warn_json).collect::<Vec<_>>(),
         });
+        if !chances.is_empty() {
+            v["chance"] = Value::Array(chances.iter().map(chance_json).collect());
+        }
         if !warns.is_empty() {
             v["diagnostics"] = diags_json(&warns);
         }
@@ -250,8 +443,32 @@ pub fn run(src: &str, name: &str, c: &Common, per_rep: bool) -> Outcome {
     if rep.length.is_some() {
         let _ = write!(s, " | warmup {}", fmt(rep.warmup));
     }
-    let _ = writeln!(s, " | seed {} | times in {}", rep.seed, rep.unit);
-    s.push_str(&text_report(&model, &rep));
+    let _ = writeln!(
+        s,
+        " | seed {} | times in {} | ± = 95% CI",
+        rep.seed, rep.unit
+    );
+    if c.metrics.is_empty() {
+        s.push_str(&text_report(&model, &rep));
+    } else {
+        for m in rep.metrics.iter().filter(|m| shown(&m.name)) {
+            let pm = match m.half_width {
+                Some(h) => format!("{} ±{}", fmt(m.mean), fmt(h)),
+                None => fmt(m.mean),
+            };
+            let _ = writeln!(
+                s,
+                "{}  mean {pm}  min {}  max {}  ({} replications)",
+                m.name,
+                fmt(m.min),
+                fmt(m.max),
+                m.n
+            );
+        }
+    }
+    if !chances.is_empty() {
+        s.push_str(&chance_text(&chances));
+    }
     Outcome {
         stdout: s,
         stderr: warn_text(&warns, src, name),
@@ -341,8 +558,11 @@ fn text_report(m: &Model, r: &Report) -> String {
     if let Some(f) = r.metric("finish_time") {
         let _ = write!(
             s,
-            "\nfinish time  mean {}  min {}  max {}\n",
+            "\nfinish time  mean {}  p5 {}  p50 {}  p95 {}  min {}  max {}\n",
             pm("finish_time"),
+            fmt(across(f, 0.05)),
+            fmt(across(f, 0.5)),
+            fmt(across(f, 0.95)),
             fmt(f.min),
             fmt(f.max)
         );
@@ -583,12 +803,7 @@ pub fn compare(
             } else if metrics.is_empty() {
                 is_default(m, &x.name)
             } else {
-                metrics.iter().any(|q| {
-                    x.name == *q
-                        || x.name
-                            .strip_prefix(q.as_str())
-                            .is_some_and(|t| t.starts_with('.'))
-                })
+                metrics.iter().any(|q| metric_matches(&x.name, q))
             };
             if pick && seen.insert(x.name.clone()) {
                 sel.push(x.name.clone());
@@ -596,20 +811,11 @@ pub fn compare(
         }
     }
     for q in metrics {
-        if !all
-            && !sel.iter().any(|n| {
-                n == q
-                    || n.strip_prefix(q.as_str())
-                        .is_some_and(|t| t.starts_with('.'))
-            })
-        {
-            return Outcome {
-                stderr: format!(
-                    "waitline: no metric matches `{q}` (see `waitline run` output for names)\n"
-                ),
-                code: 2,
-                ..Outcome::default()
-            };
+        if !all && !sel.iter().any(|n| metric_matches(n, q)) {
+            let names = reports
+                .iter()
+                .flat_map(|r| r.metrics.iter().map(|m| m.name.as_str()));
+            return no_metric(q, names);
         }
     }
     let diffs: Vec<HashMap<String, MetricDiff>> = reports[1..]
@@ -666,7 +872,7 @@ pub fn compare(
 
     let n = reports.len();
     let mut s = format!(
-        "waitline {VERSION} | {name} | compare {} | {} | seed {} | times in {} | common random numbers\n",
+        "waitline {VERSION} | {name} | compare {} | {} | seed {} | times in {} | common random numbers | ± = 95% CI\n",
         plural(n, "scenario"),
         run_desc(r0.length, r0.unit, r0.reps),
         r0.seed,
@@ -751,6 +957,26 @@ mod tests {
         assert_eq!(fmt(f64::INFINITY), "-");
         assert_eq!(fmt_sig(12.345678, 6), "12.3457");
         assert!(!fmt(1.5e12).contains('e'));
+    }
+
+    #[test]
+    fn wilson_known_values() {
+        let near = |a: f64, b: f64| assert!((a - b).abs() < 5e-4, "{a} vs {b}");
+        let (p, lo, hi) = wilson(0, 10);
+        assert_eq!(p, 0.0);
+        assert_eq!(lo, 0.0);
+        near(hi, 0.2775);
+        let (_, lo, hi) = wilson(5, 10);
+        near(lo, 0.2366);
+        near(hi, 0.7634);
+        let (p, lo, hi) = wilson(10, 10);
+        assert_eq!(p, 1.0);
+        near(lo, 0.7225);
+        assert_eq!(hi, 1.0);
+        let (p, lo, hi) = wilson(252, 2000);
+        near(p, 0.126);
+        near(lo, 0.1122);
+        near(hi, 0.1411);
     }
 
     #[test]
