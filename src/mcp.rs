@@ -6,6 +6,7 @@
 //! Batches are rejected: no revision from 2025-06-18 on allows them.
 
 use crate::app::{self, Common, Outcome};
+use crate::engine;
 use serde_json::{Map, Value, json};
 use std::io::{self, BufRead, Write};
 
@@ -17,6 +18,10 @@ const META_CAPS: &str = "io.modelcontextprotocol/clientCapabilities";
 const META_SERVER: &str = "io.modelcontextprotocol/serverInfo";
 const MAX_LINE: usize = 8 << 20;
 const MAX_REPS: u64 = 100_000;
+const MAX_SEED: u64 = 9_007_199_254_740_992;
+/// Default and largest `time_limit`, in seconds.
+const DEFAULT_TIME: f64 = 60.0;
+const MAX_TIME: f64 = 3600.0;
 const MAX_LIMIT: u64 = 10_000;
 const MAX_SCENARIOS: usize = 64;
 const INSTRUCTIONS: &str = "waitline simulates queueing systems. Call `docs` once before writing a model: it has the language reference and the CLI flags. `check` validates a model without running it. `compare` runs scenarios on the same random numbers; use it to compare options. Tool arguments `set`, `vary`, `reps`, `seed`, `chance`, `metrics` correspond to the CLI flags --set, --vary, --reps, --seed, --chance, --metric shown in `docs`.";
@@ -40,10 +45,11 @@ fn server_info() -> Value {
 
 fn tools() -> Value {
     let model = json!({"type": "string", "description": "Model source text"});
-    let path = json!({"type": "string", "description": "Model file to read instead of model"});
-    let set = json!({"type": "object", "additionalProperties": {"type": "number"}, "description": "Override `let` values: name -> plain number in the model unit"});
+    let path = json!({"type": "string", "description": "File to read instead of model"});
+    let set = json!({"type": "object", "additionalProperties": {"type": "number"}, "description": "Override `let`s: name -> number in model units"});
     let reps = json!({"type": "integer", "description": "Replications (max 100000)"});
     let seed = json!({"type": "integer", "description": "Random seed"});
+    let tl = json!({"type": "number", "description": "Seconds (default 60, max 3600)"});
     let js = json!({"type": "boolean", "description": "JSON output (default false)"});
     let tool = |name: &str, desc: &str, props: Value| {
         json!({"name": name, "description": desc, "inputSchema": {
@@ -65,15 +71,15 @@ fn tools() -> Value {
         tool(
             "run",
             "Simulate a model and return statistics.",
-            json!({"model": model, "path": path, "set": set, "reps": reps, "seed": seed, "json": js,
+            json!({"model": model, "path": path, "set": set, "reps": reps, "seed": seed, "json": js, "time_limit": tl,
                 "metrics": {"type": "array", "items": {"type": "string"}, "description": "Show only these metrics (exact name or dotted prefix)"},
-                "chance": {"type": "array", "items": {"type": "string"}, "description": "Conditions 'METRIC OP VALUE', OP one of < <= > >=, VALUE a plain number in the model unit, e.g. 'finish_time > 1560'; reports the chance with a 95% interval"}})
+                "chance": {"type": "array", "items": {"type": "string"}, "description": "'METRIC OP VALUE' (OP < <= > >=), e.g. 'finish_time > 1560': chance, 95% interval"}})
         ),
         tool(
             "compare",
-            "Run scenarios (the product of vary) on shared random numbers and show differences.",
+            "Run the product of `vary` on shared random numbers; show differences.",
             json!({
-                "model": model, "path": path, "set": set, "reps": reps, "seed": seed, "json": js,
+                "model": model, "path": path, "set": set, "reps": reps, "seed": seed, "json": js, "time_limit": tl,
                 "vary": {"type": "object", "additionalProperties": {"type": "array", "items": {"type": "number"}},
                     "description": "name -> values to try (max 64 scenarios)"},
                 "metrics": {"type": "array", "items": {"type": "string"}, "description": "Metrics to show"},
@@ -84,7 +90,7 @@ fn tools() -> Value {
             "trace",
             "Return the event log of one replication.",
             json!({
-                "model": model, "path": path, "set": set, "seed": seed, "json": js,
+                "model": model, "path": path, "set": set, "seed": seed, "json": js, "time_limit": tl,
                 "rep": {"type": "integer", "description": "Replication index (default 0)"},
                 "limit": {"type": "integer", "description": "Max events (default 200, max 10000)"},
                 "from": {"type": "number", "description": "First event time (default 0)"},
@@ -102,13 +108,38 @@ fn allowed(tool: &str) -> &'static [&'static str] {
         "docs" => &[],
         "check" => &["model", "path", "set"],
         "run" => &[
-            "model", "path", "set", "reps", "seed", "json", "metrics", "chance",
+            "model",
+            "path",
+            "set",
+            "reps",
+            "seed",
+            "json",
+            "metrics",
+            "chance",
+            "time_limit",
         ],
         "compare" => &[
-            "model", "path", "set", "reps", "seed", "json", "vary", "metrics", "all",
+            "model",
+            "path",
+            "set",
+            "reps",
+            "seed",
+            "json",
+            "vary",
+            "metrics",
+            "all",
+            "time_limit",
         ],
         _ => &[
-            "model", "path", "set", "seed", "json", "rep", "limit", "from",
+            "model",
+            "path",
+            "set",
+            "seed",
+            "json",
+            "rep",
+            "limit",
+            "from",
+            "time_limit",
         ],
     }
 }
@@ -116,12 +147,18 @@ fn allowed(tool: &str) -> &'static [&'static str] {
 fn uint(a: &Map<String, Value>, k: &str, max: u64) -> Rpc<Option<u64>> {
     match a.get(k) {
         None | Some(Value::Null) => Ok(None),
-        Some(v) => match v.as_u64() {
+        Some(v) => match v.as_u64().or_else(|| whole_f64(v)) {
             Some(n) if n <= max => Ok(Some(n)),
             Some(_) => bad(format!("`{k}` is above the limit of {max}")),
             None => bad(format!("`{k}` must be a non-negative integer")),
         },
     }
+}
+
+/// A number such as `20.0` that is a whole number, up to 2^64.
+fn whole_f64(v: &Value) -> Option<u64> {
+    let x = v.as_f64()?;
+    (x >= 0.0 && x.fract() == 0.0 && x < 18446744073709551616.0).then_some(x as u64)
 }
 
 fn boolean(a: &Map<String, Value>, k: &str) -> Rpc<bool> {
@@ -173,9 +210,7 @@ fn source(a: &Map<String, Value>) -> Rpc<Result<(String, String), String>> {
     };
     match (get("model")?, get("path")?) {
         (Some(m), None) => Ok(Ok((m.to_string(), "model".to_string()))),
-        (None, Some(p)) => Ok(std::fs::read_to_string(p)
-            .map(|s| (s, p.to_string()))
-            .map_err(|e| format!("cannot read {p}: {e}"))),
+        (None, Some(p)) => Ok(app::read_model_file(p).map(|s| (s, p.to_string()))),
         _ => bad("give exactly one of `model` (source text) or `path` (file)"),
     }
 }
@@ -193,7 +228,18 @@ fn call(tool: &str, a: &Map<String, Value>) -> Reply {
     if reps == Some(0) {
         return bad("`reps` must be at least 1");
     }
-    let seed = uint(a, "seed", u64::MAX)?;
+    let seed = uint(a, "seed", MAX_SEED)?;
+    let time_limit = match a.get("time_limit") {
+        None | Some(Value::Null) => DEFAULT_TIME,
+        Some(v) => match number(v, "`time_limit`")? {
+            t if t > 0.0 && t <= MAX_TIME => t,
+            _ => {
+                return bad(format!(
+                    "`time_limit` must be above 0 and at most {MAX_TIME} seconds"
+                ));
+            }
+        },
+    };
     let metrics = strings(a, "metrics")?;
     let common = Common {
         sets: sets.clone(),
@@ -203,6 +249,11 @@ fn call(tool: &str, a: &Map<String, Value>) -> Reply {
         json,
         metrics: metrics.clone(),
         chance: strings(a, "chance")?,
+        limits: engine::Limits {
+            time_limit: Some(time_limit),
+            ..engine::Limits::default()
+        },
+        mcp: true,
     };
     // Validate every argument before reading the file, so a bad call fails the same way each time.
     let mut vary = vec![];
@@ -210,7 +261,6 @@ fn call(tool: &str, a: &Map<String, Value>) -> Reply {
     if tool == "compare" {
         match a.get("vary") {
             Some(Value::Object(m)) if !m.is_empty() => {
-                let mut combos = 1usize;
                 for (k, v) in m {
                     let Value::Array(xs) = v else {
                         return bad(format!("`vary.{k}` must be an array of numbers"));
@@ -218,16 +268,15 @@ fn call(tool: &str, a: &Map<String, Value>) -> Reply {
                     if xs.is_empty() {
                         return bad(format!("`vary.{k}` is empty"));
                     }
-                    combos = combos.saturating_mul(xs.len());
                     let xs = xs
                         .iter()
                         .map(|x| number(x, &format!("`vary.{k}` entries")))
                         .collect::<Result<Vec<_>, _>>()?;
                     vary.push((k.clone(), xs));
                 }
-                if combos > MAX_SCENARIOS {
+                if app::scenario_count(&vary).is_err() {
                     return bad(format!(
-                        "`vary` gives {combos} scenarios; the limit is {MAX_SCENARIOS}"
+                        "`vary` gives more than {MAX_SCENARIOS} scenarios (the limit)"
                     ));
                 }
             }
@@ -252,7 +301,7 @@ fn call(tool: &str, a: &Map<String, Value>) -> Reply {
         "check" => app::check(&src, &name, &sets, json),
         "run" => app::run(&src, &name, &common, false),
         "compare" => app::compare(&src, &name, &vary, &metrics, all, &common),
-        _ => app::trace(&src, &name, &sets, seed, rep, limit, from, json),
+        _ => app::trace(&src, &name, &common, rep, limit, from),
     });
     match o {
         Ok(o) => Ok(outcome(o)),
@@ -332,6 +381,9 @@ impl Server {
             return None; // a response to a request we never send
         }
         let invalid = m.get("jsonrpc").and_then(Value::as_str) != Some("2.0") || method.is_none();
+        if invalid && id.is_none() && m.get("jsonrpc").is_none() {
+            return None; // not JSON-RPC at all and nothing to answer to
+        }
         if invalid {
             let e = err(
                 -32600,

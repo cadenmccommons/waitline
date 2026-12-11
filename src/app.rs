@@ -1,6 +1,8 @@
 //! Command layer shared by the CLI and the MCP server: inputs in, text out. No printing, no exit.
 
-use crate::engine::{self, MetricDiff, Report, RunError, RunOptions, TraceOptions};
+use crate::engine::{
+    self, Budget, Limit, Limits, MetricDiff, Report, RunError, RunOptions, TraceOptions,
+};
 use crate::ir::{Capacity, Model, RunSpec};
 use crate::lang::{self, Diagnostic, Severity};
 use serde_json::{Map, Value, json};
@@ -28,6 +30,46 @@ pub struct Common {
     pub metrics: Vec<String>,
     /// `run` only: raw `METRIC OP VALUE` conditions.
     pub chance: Vec<String>,
+    /// Stored-value budget and wall-clock limit for the whole request.
+    pub limits: Limits,
+    /// Called over MCP: error text must not tell the caller to run CLI commands.
+    pub mcp: bool,
+}
+
+/// Largest model file read, in bytes.
+pub const MAX_FILE: u64 = 8 << 20;
+
+/// Read a model file: a regular file of at most 8 MiB (a FIFO or device would block or never end).
+pub fn read_model_file(path: &str) -> Result<String, String> {
+    use std::io::Read;
+    let bad = |e: &dyn std::fmt::Display| format!("cannot read {path}: {e}");
+    let meta = std::fs::metadata(path).map_err(|e| bad(&e))?;
+    if !meta.is_file() {
+        return Err(bad(&"not a regular file"));
+    }
+    if meta.len() > MAX_FILE {
+        return Err(bad(&"file is larger than 8 MiB"));
+    }
+    let mut s = String::new();
+    std::fs::File::open(path)
+        .and_then(|f| f.take(MAX_FILE + 1).read_to_string(&mut s))
+        .map_err(|e| bad(&e))?;
+    if s.len() as u64 > MAX_FILE {
+        return Err(bad(&"file is larger than 8 MiB"));
+    }
+    Ok(s)
+}
+
+/// Number of scenarios in a `vary` product, or an error text when it is 0, overflows or exceeds 64.
+pub fn scenario_count(vary: &[(String, Vec<f64>)]) -> Result<usize, String> {
+    let n = vary
+        .iter()
+        .try_fold(1usize, |a, v| a.checked_mul(v.1.len()))
+        .filter(|n| *n <= 64);
+    match n {
+        Some(n) => Ok(n),
+        None => Err("--vary gives more than 64 combinations; the limit is 64".to_string()),
+    }
 }
 
 pub fn docs() -> &'static str {
@@ -145,16 +187,61 @@ fn compile_err(
     }
 }
 
+/// The engine's message plus, for a resource limit, what was exceeded and what to do about it.
+fn limit_text(e: &RunError, mcp: bool) -> String {
+    let (what, raise) = match (&e.limit, mcp) {
+        (Some(Limit::Observations { max }), false) => (
+            format!(
+                "the run stored more than {max} values at once (observations, entities and queued events)"
+            ),
+            ", or raise --max-observations N",
+        ),
+        (Some(Limit::Observations { max }), true) => (
+            format!(
+                "the run stored more than {max} values at once (observations, entities and queued events)"
+            ),
+            "",
+        ),
+        (
+            Some(Limit::Time {
+                secs,
+                reps_done,
+                reps,
+            }),
+            mcp,
+        ) => (
+            format!(
+                "stopped by the time limit of {} s after {reps_done} of {reps} replications finished",
+                fmt_sig(*secs, 6)
+            ),
+            if mcp {
+                ", or raise `time_limit`"
+            } else {
+                ", or raise --time-limit SECONDS"
+            },
+        ),
+        (None, _) => return e.message.clone(),
+    };
+    let fewer = if matches!(e.limit, Some(Limit::Time { .. })) {
+        "use fewer replications, a shorter run or a simpler model"
+    } else {
+        "use a shorter run or fewer replications"
+    };
+    format!("{what}; {fewer}{raise}")
+}
+
 fn run_err(
     e: &RunError,
     src: &str,
     name: &str,
-    json: bool,
+    c: &Common,
     scenario: Option<(&str, &str)>,
 ) -> Outcome {
+    let json = c.json;
+    let message = limit_text(e, c.mcp);
     if json {
         let mut v = json!({"ok": false, "error": {
-            "message": e.message, "line": e.line, "rep": e.rep, "time": jn(e.time)}});
+            "message": message, "line": e.line, "rep": e.rep, "time": jn(e.time)}});
         if let Some((l, p)) = scenario {
             v["scenario"] = json!({"label": l, "params": p});
         }
@@ -166,7 +253,7 @@ fn run_err(
     if let Some((l, p)) = scenario {
         let _ = writeln!(s, "scenario {l} ({p}):");
     }
-    let _ = writeln!(s, "error: {}", e.message);
+    let _ = writeln!(s, "error: {message}");
     let at = format!("(replication {}, time {})", e.rep, fmt(e.time));
     match e.line {
         Some(l) => {
@@ -199,6 +286,10 @@ fn warn_text(w: &[Diagnostic], src: &str, name: &str) -> String {
     lang::render(w, src, name)
 }
 
+fn budget(c: &Common) -> Budget {
+    Budget::new(c.limits)
+}
+
 fn engine_opts(c: &Common) -> RunOptions {
     RunOptions {
         reps: c.reps,
@@ -229,7 +320,7 @@ fn edit_distance(a: &str, b: &str) -> usize {
 }
 
 /// Usage error for a metric name that matches nothing, with up to 5 close names.
-fn no_metric<'a>(q: &str, names: impl Iterator<Item = &'a str>) -> Outcome {
+fn no_metric<'a>(q: &str, names: impl Iterator<Item = &'a str>, mcp: bool) -> Outcome {
     let lq = q.to_lowercase();
     let mut c: Vec<(usize, &str)> = names
         .map(|n| {
@@ -249,7 +340,11 @@ fn no_metric<'a>(q: &str, names: impl Iterator<Item = &'a str>) -> Outcome {
     if !close.is_empty() {
         let _ = write!(m, "; did you mean {}?", close.join(", "));
     }
-    m.push_str(" `waitline run FILE --json` lists every name.\n");
+    m.push_str(if mcp {
+        " Call `run` with `json: true` to list every name.\n"
+    } else {
+        " `waitline run FILE --json` lists every name.\n"
+    });
     Outcome {
         stderr: m,
         code: 2,
@@ -276,7 +371,7 @@ fn chance_usage(raw: &str) -> Outcome {
     }
 }
 
-fn parse_chance(raw: &str, rep: &Report) -> Result<Chance, Outcome> {
+fn parse_chance(raw: &str, rep: &Report, mcp: bool) -> Result<Chance, Outcome> {
     let bad = || chance_usage(raw);
     let i = raw.find(['<', '>']).ok_or_else(bad)?;
     let metric = raw[..i].trim();
@@ -295,6 +390,7 @@ fn parse_chance(raw: &str, rep: &Report) -> Result<Chance, Outcome> {
         return Err(no_metric(
             metric,
             rep.metrics.iter().map(|m| m.name.as_str()),
+            mcp,
         ));
     };
     let vals = m.per_rep.iter().filter(|x| !x.is_nan());
@@ -383,16 +479,21 @@ pub fn run(src: &str, name: &str, c: &Common, per_rep: bool) -> Outcome {
         Ok(x) => x,
         Err(o) => return o,
     };
-    let rep = match engine::run(&model, &engine_opts(c)) {
+    let rep = match engine::run_with(&model, &engine_opts(c), &budget(c)) {
         Ok(r) => r,
-        Err(e) => return run_err(&e, src, name, c.json, None),
+        Err(e) => return run_err(&e, src, name, c, None),
     };
     for q in &c.metrics {
         if !rep.metrics.iter().any(|m| metric_matches(&m.name, q)) {
-            return no_metric(q, rep.metrics.iter().map(|m| m.name.as_str()));
+            return no_metric(q, rep.metrics.iter().map(|m| m.name.as_str()), c.mcp);
         }
     }
-    let chances = match c.chance.iter().map(|q| parse_chance(q, &rep)).collect() {
+    let chances = match c
+        .chance
+        .iter()
+        .map(|q| parse_chance(q, &rep, c.mcp))
+        .collect()
+    {
         Ok(v) => v,
         Err(o) => return o,
     };
@@ -499,11 +600,7 @@ fn text_report(m: &Model, r: &Report) -> String {
     };
     let mut s = String::new();
     if !m.params.is_empty() {
-        let p: Vec<String> = m
-            .params
-            .iter()
-            .map(|(k, v)| format!("{k}={}", fmt(*v)))
-            .collect();
+        let p: Vec<String> = m.params.iter().map(|(k, v)| format!("{k}={v}")).collect();
         let _ = writeln!(s, "params: {}", p.join(" "));
     }
     for src in &m.sources {
@@ -622,22 +719,13 @@ pub fn check(src: &str, name: &str, sets: &[(String, f64)], json: bool) -> Outco
 
 // ------------------------------------------------------------------ trace
 
-#[allow(clippy::too_many_arguments)]
-pub fn trace(
-    src: &str,
-    name: &str,
-    sets: &[(String, f64)],
-    seed: Option<u64>,
-    rep: u32,
-    limit: usize,
-    from: f64,
-    json: bool,
-) -> Outcome {
-    let (m, warns) = match compile(src, name, sets, json) {
+pub fn trace(src: &str, name: &str, c: &Common, rep: u32, limit: usize, from: f64) -> Outcome {
+    let (seed, json) = (c.seed, c.json);
+    let (m, warns) = match compile(src, name, &c.sets, json) {
         Ok(x) => x,
         Err(o) => return o,
     };
-    let evs = match engine::trace(
+    let evs = match engine::trace_with(
         &m,
         &TraceOptions {
             seed,
@@ -645,9 +733,10 @@ pub fn trace(
             limit,
             from,
         },
+        &budget(c),
     ) {
         Ok(e) => e,
-        Err(e) => return run_err(&e, src, name, json, None),
+        Err(e) => return run_err(&e, src, name, c, None),
     };
     let seed = seed.unwrap_or(run_spec(&m).1);
     let unit = m.unit.name();
@@ -714,19 +803,34 @@ fn label(i: usize) -> String {
     }
 }
 
-fn is_default(m: &Model, n: &str) -> bool {
-    n == "finish_time"
-        || m.sources.iter().any(|s| {
-            n == format!("{}.time_in_system.mean", s.name)
-                || n == format!("{}.left", s.name)
-                || n.starts_with(&format!("{}.left.", s.name))
-        })
-        || m.resources.iter().any(|r| {
-            ["utilization", "wait.mean", "queue_length.avg"]
-                .iter()
-                .any(|k| n == format!("{}.{k}", r.name))
-        })
-        || m.records.iter().any(|r| n == format!("{r}.mean"))
+/// The metrics `compare` shows without `--metric` / `--all`, looked up by name.
+struct Defaults {
+    exact: HashSet<String>,
+    /// `SOURCE.left.` prefixes (one per arrival: every label counts).
+    left: Vec<String>,
+}
+
+impl Defaults {
+    fn new(m: &Model) -> Defaults {
+        let mut exact: HashSet<String> = HashSet::from(["finish_time".to_string()]);
+        let mut left = Vec::new();
+        for s in &m.sources {
+            exact.insert(format!("{}.time_in_system.mean", s.name));
+            exact.insert(format!("{}.left", s.name));
+            left.push(format!("{}.left.", s.name));
+        }
+        for r in &m.resources {
+            for k in ["utilization", "wait.mean", "queue_length.avg"] {
+                exact.insert(format!("{}.{k}", r.name));
+            }
+        }
+        exact.extend(m.records.iter().map(|r| format!("{r}.mean")));
+        Defaults { exact, left }
+    }
+
+    fn has(&self, n: &str) -> bool {
+        self.exact.contains(n) || self.left.iter().any(|p| n.starts_with(p.as_str()))
+    }
 }
 
 pub fn compare(
@@ -737,6 +841,21 @@ pub fn compare(
     all: bool,
     c: &Common,
 ) -> Outcome {
+    let usage = |m: String| Outcome {
+        stderr: format!("waitline: {m}\n"),
+        code: 2,
+        ..Outcome::default()
+    };
+    if let Err(m) = scenario_count(vary) {
+        return usage(m);
+    }
+    for (i, (n, _)) in vary.iter().enumerate() {
+        if vary[..i].iter().any(|v| v.0 == *n) {
+            return usage(format!(
+                "--vary `{n}` is given twice; list all its values in one"
+            ));
+        }
+    }
     let mut combos: Vec<Vec<f64>> = vec![vec![]];
     for (_, vals) in vary {
         combos = combos
@@ -757,7 +876,7 @@ pub fn compare(
             let d: Vec<String> = names
                 .iter()
                 .zip(p)
-                .map(|(n, v)| format!("{n}={}", fmt(*v)))
+                .map(|(n, v)| format!("{n}={v}"))
                 .collect();
             if d.is_empty() {
                 "no variation".to_string()
@@ -787,21 +906,23 @@ pub fn compare(
         }
     }
     let mut reports = Vec::new();
+    let budget = budget(c); // one clock and one budget for the whole request
     for (i, m) in models.iter().enumerate() {
-        match engine::run(m, &engine_opts(c)) {
+        match engine::run_with(m, &engine_opts(c), &budget) {
             Ok(r) => reports.push(r),
-            Err(e) => return run_err(&e, src, name, c.json, Some((&label(i), &descs[i]))),
+            Err(e) => return run_err(&e, src, name, c, Some((&label(i), &descs[i]))),
         }
     }
+    let defaults: Vec<Defaults> = models.iter().map(Defaults::new).collect();
     // Metric selection, union over scenarios in first-seen order.
     let mut sel: Vec<String> = Vec::new();
     let mut seen = HashSet::new();
-    for (m, r) in models.iter().zip(&reports) {
+    for (d, r) in defaults.iter().zip(&reports) {
         for x in &r.metrics {
             let pick = if all {
                 true
             } else if metrics.is_empty() {
-                is_default(m, &x.name)
+                d.has(&x.name)
             } else {
                 metrics.iter().any(|q| metric_matches(&x.name, q))
             };
@@ -815,7 +936,7 @@ pub fn compare(
             let names = reports
                 .iter()
                 .flat_map(|r| r.metrics.iter().map(|m| m.name.as_str()));
-            return no_metric(q, names);
+            return no_metric(q, names, c.mcp);
         }
     }
     let diffs: Vec<HashMap<String, MetricDiff>> = reports[1..]
@@ -848,7 +969,7 @@ pub fn compare(
                 let mut ds = vec![Value::Null];
                 for d in &diffs {
                     ds.push(d.get(n).map_or(Value::Null, |d| {
-                        json!({"diff": jn(d.diff), "half_width": jo(d.half_width), "distinguishable": d.distinguishable})
+                        json!({"diff": jn(d.diff), "half_width": jo(d.half_width), "distinguishable": d.distinguishable, "n": d.n})
                     }));
                 }
                 json!({"name": n, "values": values, "diffs": ds})
@@ -890,12 +1011,17 @@ pub fn compare(
     head.extend((0..n).map(label));
     head.extend((1..n).map(|i| format!("{}-A", label(i))));
     let mut rows = vec![head];
+    let mut fewest = u32::MAX;
     for m in &sel {
         let mut r = vec![m.clone()];
         r.extend((0..n).map(|i| mean_of(i, m).map_or("-".to_string(), fmt)));
         for d in &diffs {
             r.push(d.get(m).map_or("-".to_string(), |d| {
                 let mut t = fmt(d.diff);
+                if d.n < r0.reps {
+                    t.push('*'); // directly after the number, unlike the distinguishable mark
+                    fewest = fewest.min(d.n);
+                }
                 if let Some(h) = d.half_width {
                     let _ = write!(t, " ±{}", fmt(h));
                 }
@@ -921,6 +1047,13 @@ pub fn compare(
         let _ = writeln!(s, "{}", line.join("   ").trim_end());
     }
     s.push_str("* difference is distinguishable from 0 at 95% confidence\n");
+    if fewest != u32::MAX {
+        let _ = writeln!(
+            s,
+            "* directly after a difference: it uses only the replications where both scenarios have a value ({fewest} of {} at fewest)",
+            r0.reps
+        );
+    }
     if !warns_all.is_empty() {
         s.push_str("\nwarnings\n");
         for (l, w) in &warns_all {

@@ -186,6 +186,9 @@ pub enum Expr {
     Neg(Box<Expr>),
     Not(Box<Expr>),
     Bin(BinOp, Box<Expr>, Box<Expr>),
+    /// A long left-associated chain `((first op a) op b) ...`, kept flat so deep recursion is not
+    /// needed to evaluate or drop it. Same results as the nested `Bin`s, with the same short-cuts.
+    Fold(Box<Expr>, Vec<(BinOp, Expr)>),
     Call(Func, Vec<Expr>),
     Draw {
         site: u32,

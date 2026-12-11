@@ -656,3 +656,229 @@ fn help_mentions_new_flags() {
     }
     assert!(wl(&["compare", "--help"]).out.contains("plain numbers"));
 }
+
+// ---------------------------------------------------------------- audit 2
+
+const FLOOD: &str = "arrive a every 1 { delay 1 }\nrun 1e12 reps 3\n";
+
+#[test]
+fn reps_limit_everywhere() {
+    let o = wl_in(
+        &["run", "-"],
+        Some("arrive a every 1 limit 1 { delay 1 }\nrun until done reps 4000000000\n"),
+    );
+    assert_eq!(o.code, 1);
+    assert!(o.err.contains("1000000"), "{}", o.err);
+    let o = wl(&["run", COFFEE, "--reps", "1000001"]);
+    assert_eq!(o.code, 2);
+    assert!(o.err.contains("1000000"), "{}", o.err);
+}
+
+#[test]
+fn observation_budget_stops_a_run() {
+    let o = wl_in(&["run", "-", "--max-observations", "100000"], Some(FLOOD));
+    assert_eq!(o.code, 3, "{}", o.err);
+    assert!(o.err.contains("--max-observations"), "{}", o.err);
+    assert!(o.err.contains("fewer replications"), "{}", o.err);
+    let o = wl_in(
+        &["run", "-", "--max-observations", "100000", "--json"],
+        Some(FLOOD),
+    );
+    assert_eq!(o.code, 3);
+    assert_eq!(js(&o)["ok"], false);
+    // the default is generous: a normal run is not affected
+    assert_eq!(wl(&["run", COFFEE, "--reps", "20"]).code, 0);
+    assert_eq!(wl(&["run", COFFEE, "--max-observations", "0"]).code, 2);
+}
+
+#[test]
+fn time_limit_stops_run_compare_and_trace() {
+    let big = "let n = 1\narrive a every n { delay 1 }\nrun 1e12 reps 3\n";
+    let t = std::time::Instant::now();
+    for args in [
+        vec!["run", "-", "--time-limit", "0.3"],
+        vec!["compare", "-", "--vary", "n=1,2", "--time-limit", "0.3"],
+        vec!["trace", "-", "--from", "1e11", "--time-limit", "0.3"],
+    ] {
+        let o = wl_in(
+            &[&args[..], &["--max-observations", "4000000000"]].concat(),
+            Some(big),
+        );
+        assert_eq!(o.code, 3, "{args:?}: {}", o.err);
+        assert!(o.err.contains("time limit"), "{}", o.err);
+        assert!(o.err.contains("--time-limit"), "{}", o.err);
+    }
+    assert!(t.elapsed().as_secs_f64() < 30.0);
+    let o = wl_in(&["run", "-", "--time-limit", "0"], Some(big));
+    assert_eq!(o.code, 2);
+    let o = wl(&["run", COFFEE, "--reps", "20", "--time-limit", "30"]);
+    assert_eq!(o.code, 0);
+}
+
+#[test]
+fn vary_arithmetic_is_checked() {
+    for v in [
+        "n=-9223372036854775808..9223372036854775807",
+        "n=0..9223372036854775807",
+        "n=9223372036854775800..9223372036854775807",
+    ] {
+        let o = wl(&["compare", COFFEE, "--vary", v]);
+        assert_eq!(o.code, 2, "{v}: {}", o.err);
+        assert!(!o.err.contains("panicked"), "{}", o.err);
+    }
+    let mut a = vec!["compare", COFFEE];
+    let flags: Vec<String> = (0..64).map(|i| format!("n{i}=1,2")).collect();
+    for f in &flags {
+        a.extend(["--vary", f]);
+    }
+    let o = wl(&a);
+    assert_eq!(o.code, 2, "{}", o.err);
+    assert!(o.err.contains("64"), "{}", o.err);
+    let o = wl(&[
+        "compare",
+        COFFEE,
+        "--vary",
+        "baristas=1,2",
+        "--vary",
+        "baristas=3",
+    ]);
+    assert_eq!(o.code, 2);
+    assert!(o.err.contains("twice"), "{}", o.err);
+}
+
+#[test]
+fn compare_labels_keep_full_precision() {
+    let src =
+        "let x = 0.123456789\narrive a every exp(1) { delay x }\nresource r 1\nrun 100 reps 5\n";
+    let o = wl_in(&["compare", "-", "--vary", "x=0.123456789,0.2"], Some(src));
+    assert_eq!(o.code, 0, "{}", o.err);
+    assert!(o.out.contains("A: x=0.123456789 (baseline)"), "{}", o.out);
+    let o = wl_in(&["run", "-", "--reps", "2"], Some(src));
+    assert!(o.out.contains("params: x=0.123456789\n"), "{}", o.out);
+}
+
+#[test]
+fn only_regular_files_up_to_8_mib() {
+    let o = wl(&["run", "/dev/zero"]);
+    assert_eq!(o.code, 2);
+    assert!(o.err.contains("regular file"), "{}", o.err);
+    let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    let fifo = dir.join("wl.fifo");
+    let _ = std::fs::remove_file(&fifo);
+    assert!(
+        Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let o = wl(&["run", fifo.to_str().unwrap()]);
+    assert_eq!(o.code, 2);
+    assert!(o.err.contains("regular file"), "{}", o.err);
+    let big = dir.join("wl_big.sim");
+    std::fs::write(&big, format!("#{}\n", "x".repeat(9 << 20))).unwrap();
+    let o = wl(&["check", big.to_str().unwrap()]);
+    assert_eq!(o.code, 2);
+    assert!(o.err.contains("8 MiB"), "{}", o.err);
+    let o = wl(&["check", dir.to_str().unwrap()]);
+    assert_eq!(o.code, 2);
+}
+
+#[test]
+fn per_rep_needs_json() {
+    let o = wl(&["run", COFFEE, "--per-rep"]);
+    assert_eq!(o.code, 2);
+    assert!(o.err.contains("--json"), "{}", o.err);
+    assert_eq!(
+        wl(&["run", COFFEE, "--per-rep", "--json", "--reps", "3"]).code,
+        0
+    );
+}
+
+#[test]
+fn override_errors_have_no_source_snippet() {
+    for args in [
+        vec!["run", COFFEE, "--set", "nope=1"],
+        vec!["check", COFFEE, "--set", "baristas=1", "--set", "bars=2"],
+    ] {
+        let o = wl(&args);
+        assert_eq!(o.code, 1, "{}", o.err);
+        assert!(o.err.contains("names no `let`"), "{}", o.err);
+        assert!(
+            !o.err.contains("-->") && !o.err.contains('^') && !o.err.contains(" | "),
+            "{}",
+            o.err
+        );
+    }
+}
+
+#[test]
+fn until_done_warmup_has_its_own_error() {
+    let o = wl_in(
+        &["check", "-"],
+        Some("arrive a every 1 limit 1 { delay 1 }\nrun until done warmup 5\n"),
+    );
+    assert_eq!(o.code, 1);
+    assert!(
+        o.err
+            .contains("`warmup` cannot be used with `run until done`"),
+        "{}",
+        o.err
+    );
+}
+
+#[test]
+fn chance_recipe_gives_a_real_probability() {
+    let src = "resource packer 1\narrive order every 0 first 0 limit 500 { use packer for uniform(2, 4) }\nrun until done reps 2000\n";
+    let o = wl_in(
+        &["run", "-", "--json", "--chance", "finish_time > 1510"],
+        Some(src),
+    );
+    assert_eq!(o.code, 0, "{}", o.err);
+    let c = &js(&o)["chance"][0];
+    let (k, n) = (c["count"].as_u64().unwrap(), c["n"].as_u64().unwrap());
+    assert!(k > 0 && k < n, "{k} of {n}");
+    let doc = wl(&["docs"]).out;
+    assert!(doc.contains("finish_time > 1510") && !doc.contains("finish_time > 1560"));
+}
+
+#[test]
+fn reference_lists_every_flag() {
+    let doc = wl(&["docs"]).out;
+    for f in [
+        "--threads",
+        "--per-rep",
+        "--all",
+        "--metric",
+        "--time-limit",
+        "--max-observations",
+        "across_reps",
+    ] {
+        assert!(doc.contains(f), "{f}");
+    }
+}
+
+#[test]
+fn compare_marks_differences_over_fewer_replications() {
+    let src = "let p = 50\narrive a every 1 limit 1 { if uniform(0, 100) < p { record x = 1 } }\nrun until done reps 40\n";
+    let o = wl_in(&["compare", "-", "--vary", "p=50,60", "--json"], Some(src));
+    assert_eq!(o.code, 0, "{}", o.err);
+    let m = js(&o)["metrics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["name"] == "x.mean")
+        .unwrap()
+        .clone();
+    let n = m["diffs"][1]["n"].as_u64().unwrap();
+    assert!(n > 2 && n < 40, "{n}");
+    let o = wl_in(&["compare", "-", "--vary", "p=50,60"], Some(src));
+    let row = o.out.lines().find(|l| l.starts_with("x.mean")).unwrap();
+    assert!(row.contains('*'), "{row}");
+    assert!(
+        o.out
+            .contains("uses only the replications where both scenarios have a value"),
+        "{}",
+        o.out
+    );
+}

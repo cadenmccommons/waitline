@@ -527,3 +527,52 @@ fn robustness_under_garbage() {
     assert_eq!(last["id"], "final");
     assert_eq!(last["result"], json!({}));
 }
+
+#[test]
+fn audit2_limits_and_arguments() {
+    let mut c = spawn();
+    c.init();
+    let flood = "arrive a every 1 { delay 1 }\nrun 1e12 reps 3\n";
+    // time limit: validated, then enforced, with no CLI advice in the text
+    for bad in [json!(0), json!(3601), json!("x")] {
+        let r = c.call("run", json!({"model": COFFEE, "time_limit": bad}));
+        assert!(tool_error(&r).contains("time_limit"), "{r}");
+    }
+    let t = std::time::Instant::now();
+    let r = c.call("run", json!({"model": flood, "time_limit": 0.3}));
+    let e = tool_error(&r);
+    assert!(e.contains("time_limit") && !e.contains("--time"), "{e}");
+    assert!(t.elapsed().as_secs_f64() < 30.0);
+    // reps and seed bounds; integer-valued floats are accepted
+    assert!(text(&c.call("run", json!({"model": COFFEE, "reps": 20.0}))).contains("20 reps"));
+    tool_error(&c.call("run", json!({"model": COFFEE, "reps": 20.5})));
+    tool_error(&c.call("run", json!({"model": COFFEE, "reps": 100001})));
+    tool_error(&c.call("run", json!({"model": COFFEE, "seed": 9007199254740993u64})));
+    assert!(
+        !text(&c.call(
+            "run",
+            json!({"model": COFFEE, "seed": 9007199254740992u64, "reps": 2})
+        ))
+        .is_empty()
+    );
+    // vary overflow and duplicate-free scenario count
+    let r = c.call("compare", json!({"model": COFFEE, "vary": {"baristas": [-9223372036854775808i64, 9223372036854775807i64]}, "reps": 2}));
+    tool_error(&r);
+    // error text must not tell an agent to run a CLI command
+    let r = c.call(
+        "run",
+        json!({"model": COFFEE, "chance": ["finish_time > 1"]}),
+    );
+    assert!(!tool_error(&r).contains("waitline run"));
+    let r = c.call("run", json!({"model": COFFEE, "metrics": ["nope"]}));
+    assert!(!tool_error(&r).contains("waitline run"));
+    // /dev/zero and a directory fail fast
+    for p in ["/dev/zero", "/tmp"] {
+        let r = c.call("check", json!({"path": p}));
+        assert!(tool_error(&r).contains("regular file"), "{r}");
+    }
+    // no jsonrpc and no id: no reply (the next reply is for the ping)
+    c.send_raw(r#"{"method":"ping"}"#);
+    let r = c.req(json!(9), "ping", json!({}));
+    assert_eq!(r["id"], json!(9), "{r}");
+}
