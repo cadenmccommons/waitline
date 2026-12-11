@@ -270,12 +270,7 @@ fn dispatch(args: &[String]) -> Outcome {
         if cmd == "docs" {
             return text(app::docs());
         }
-        // The MCP server goes here: `waitline::mcp::serve()`.
-        return Outcome {
-            stderr: "mcp: not built yet\n".to_string(),
-            code: 2,
-            ..Outcome::default()
-        };
+        std::process::exit(waitline::mcp::serve());
     }
     let a = match parse(cmd, rest) {
         Ok(a) => a,
