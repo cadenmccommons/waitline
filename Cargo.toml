@@ -16,5 +16,4 @@ serde_json = { version = "1", features = ["preserve_order"] }
 opt-level = 3
 lto = true
 codegen-units = 1
-panic = "abort"
 strip = true

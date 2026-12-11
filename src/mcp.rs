@@ -239,13 +239,21 @@ fn call(tool: &str, a: &Map<String, Value>) -> Reply {
         Ok(x) => x,
         Err(m) => return Ok(text(m, true)),
     };
-    let o = match tool {
+    // A bug in the engine must not take the server down with it.
+    let o = std::panic::catch_unwind(|| match tool {
         "check" => app::check(&src, &name, &sets, json),
         "run" => app::run(&src, &name, &common, false),
         "compare" => app::compare(&src, &name, &vary, &metrics, all, &common),
         _ => app::trace(&src, &name, &sets, seed, rep, limit, from, json),
-    };
-    Ok(outcome(o))
+    });
+    match o {
+        Ok(o) => Ok(outcome(o)),
+        Err(_) => Ok(text(
+            "internal error: waitline hit a bug while running this model; please report the model"
+                .to_string(),
+            true,
+        )),
+    }
 }
 
 fn text(t: String, is_error: bool) -> Value {
