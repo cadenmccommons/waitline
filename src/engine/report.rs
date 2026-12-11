@@ -177,7 +177,12 @@ pub fn build(m: &Model, layout: &Layout, reps: &[RepOut], seed: u64, nreps: u32)
             warnings.push(Warning {
                 kind: "stuck",
                 message: format!(
-                    "{n} entities were still waiting for {} when nothing was left to happen",
+                    "{n} {} still waiting for {} when nothing was left to happen",
+                    if n == 1 {
+                        "entity was"
+                    } else {
+                        "entities were"
+                    },
                     r.name
                 ),
                 line: Some(r.line),

@@ -1031,10 +1031,11 @@ impl<'a> Sim<'a> {
         }
     }
 
-    fn timeout(&mut self, e: u32, seq: u64) -> Res<()> {
+    /// Returns false when the timeout was stale (the entity was granted first).
+    fn timeout(&mut self, e: u32, seq: u64) -> Res<bool> {
         let eu = e as usize;
         if self.ents[eu].timeout_seq != seq {
-            return Ok(()); // already granted
+            return Ok(false);
         }
         let r = self.ents[eu].req_res as usize;
         let (q_enter, line, pc) = (
@@ -1053,7 +1054,8 @@ impl<'a> Sim<'a> {
             self.tlog(e, line, w);
         }
         self.serve(r);
-        self.run_entity(e, pc)
+        self.run_entity(e, pc)?;
+        Ok(true)
     }
 
     fn capacity_event(&mut self, r: usize) {
@@ -1152,16 +1154,24 @@ impl<'a> Sim<'a> {
                 }
             }
             self.now = ev.time;
-            match ev.kind {
-                ARRIVAL => self.arrive(ev.a as usize)?,
+            // A stale timeout or a capacity change is not something that happened to an entity.
+            let real = match ev.kind {
+                ARRIVAL => {
+                    self.arrive(ev.a as usize)?;
+                    true
+                }
                 RESUME => {
                     let pc = self.ents[ev.a as usize].pc;
-                    self.run_entity(ev.a, pc)?
+                    self.run_entity(ev.a, pc)?;
+                    true
                 }
                 TIMEOUT => self.timeout(ev.a, ev.seq)?,
-                _ => self.capacity_event(ev.a as usize),
-            }
-            if ev.kind != CAPACITY {
+                _ => {
+                    self.capacity_event(ev.a as usize);
+                    false
+                }
+            };
+            if real {
                 self.last_event = ev.time;
                 self.quiet_since = ev.time;
             }

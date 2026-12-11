@@ -57,7 +57,7 @@ fn until_done_ends_with_repeating_schedule_and_stuck_entity() {
     assert_eq!(w.len(), 1);
     assert_eq!(
         w[0].message,
-        "1 entities were still waiting for r when nothing was left to happen"
+        "1 entity was still waiting for r when nothing was left to happen"
     );
 }
 
@@ -190,4 +190,24 @@ fn cli_seed_limit_matches_language() {
     let o = run("9007199254740993");
     assert_eq!(o.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&o.stderr).contains("--seed must be at most"));
+}
+
+#[test]
+fn stale_maxwait_timeout_does_not_move_finish_time() {
+    // The second job queues at 0 with a maxwait of 100 and is served at 5, done at 10.
+    // Its cancelled timeout at 100 must not count as the finish.
+    let src = "resource r 1\narrive j every 0 first 0 limit 2 {\n  use r maxwait 100 { leave gave_up } for 5\n}\nrun until done reps 1\n";
+    let (model, _) = waitline::lang::compile(src, &[])
+        .unwrap_or_else(|d| panic!("{}", waitline::lang::render(&d, src, "t")));
+    let r = waitline::engine::run(
+        &model,
+        &waitline::engine::RunOptions {
+            reps: None,
+            seed: None,
+            threads: Some(1),
+        },
+    )
+    .unwrap_or_else(|e| panic!("{}", e.message));
+    let f = r.metrics.iter().find(|m| m.name == "finish_time").unwrap();
+    assert_eq!(f.mean, 10.0);
 }
