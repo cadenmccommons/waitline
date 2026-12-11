@@ -96,7 +96,7 @@ Each number is the mean over replications of that replication's value; `±` is t
 
 A `record` adds one observation each time an entity executes it. For a once-per-replication quantity use `--chance` on a metric, with a plain number in the model unit (`'finish_time > 1510'`, not `25h`).
 
-Metric names (`--metric`, `--chance`, JSON): `ARRIVAL.time_in_system.mean`, `ARRIVAL.left.LABEL`, `RESOURCE.utilization`, `RESOURCE.wait.p90`, `RESOURCE.queue_length.avg`, `RECORD.mean`, `finish_time`. `waitline run FILE --json` lists all. In `trace`, `L8` is line 8 of the model.
+Metric names (`--metric`, `--chance`, JSON) use your own names (`customer.left`): `ARRIVAL.time_in_system.mean`, `ARRIVAL.left.LABEL`, `RESOURCE.utilization`, `RESOURCE.wait.p90`, `RESOURCE.queue_length.avg`, `RECORD.mean`, `finish_time`. `waitline run FILE --json` lists all. In `trace`, `L8` is line 8 of the model.
 
 ## Recipes
 

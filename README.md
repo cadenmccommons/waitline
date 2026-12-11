@@ -153,7 +153,7 @@ Claude Desktop and most other clients take a JSON config:
 
 Any client that launches a stdio server works the same way: command `waitline`, argument `mcp`.
 
-There are five tools: `docs`, `check`, `run`, `compare` and `trace`. Every tool except `docs` takes `model` (the model source text) or `path` (a file to read). A model with errors comes back as a tool error whose text is the rendered diagnostics, so the agent can fix it and retry. `waitline docs` prints the whole language reference in about 9,400 characters, so an agent can learn the language in one call. Details are in [docs/mcp.md](docs/mcp.md).
+There are five tools: `docs`, `check`, `run`, `compare` and `trace`. Every tool except `docs` takes `model` (the model source text) or `path` (a file to read). A model with errors comes back as a tool error whose text is the rendered diagnostics, so the agent can fix it and retry. `waitline docs` prints the whole language reference in about 9,500 characters, so an agent can learn the language in one call. Details are in [docs/mcp.md](docs/mcp.md).
 
 ## The language
 
