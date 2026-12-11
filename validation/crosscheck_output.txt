@@ -9,8 +9,8 @@ statistical: 44 metrics, 1000 reps, max |t| 2.36
    top ambulance.left.admitted t=2.23
 == callcenter
 deterministic: 62 metrics, worst relative difference 2.57e-15, 0 over 1e-9
-statistical: 35 metrics, 1000 reps, max |t| 3.12
-   top agent.utilization t=3.12
+statistical: 35 metrics, 1000 reps, max |t| 3.22
+   top agent.utilization t=3.22
    top call.left t=2.25
    top call.time_in_system.count t=2.25
    top call.arrived t=2.22
@@ -22,7 +22,7 @@ statistical: 56 metrics, 1000 reps, max |t| 2.40
    top drill.served t=2.35
    top drill_breakdown.time_in_system.mean t=-2.08
 == warehouse
-deterministic: 89 metrics, worst relative difference 6.53e-16, 0 over 1e-9
+deterministic: 89 metrics, worst relative difference 9.99e-16, 0 over 1e-9
 statistical: 46 metrics, 1000 reps, max |t| 2.41
    top packer.wait.mean t=-2.41
    top packer.queue_length.avg t=-1.77

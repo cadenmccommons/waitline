@@ -40,7 +40,7 @@ class Res:
     def _acc(self):
         dt = self.m.env.now - self.last
         if dt:
-            self.busy_i += self.busy * dt
+            self.busy_i += min(self.busy, self.cap) * dt
             self.cap_i += self.cap * dt
             self.q_i += len(self.q) * dt
             self.last = self.m.env.now
@@ -132,6 +132,7 @@ class Model:
         self.res, self.wip, self.arrived, self.left = {}, {}, {}, {}
         self.tis, self.records = {}, {}
         self.finish = 0.0
+        self.snap = None
         if warmup:
             self.env.process(self._warm())
 
@@ -206,6 +207,11 @@ class Model:
         self.tis[e.kind].append(self.env.now - e.t0)
         self.wip[e.kind].add(-1)
         self.finish = self.env.now
+        if self.length is None:  # until done: time averages end at the last non-capacity event
+            for r in self.res.values():
+                r._acc()
+            self.snap = ({n: (r.busy_i, r.cap_i, r.q_i) for n, r in self.res.items()},
+                         {k: lv.integral for k, lv in self.wip.items()})
 
     def record(self, name, v):
         self.records.setdefault(name, []).append(v)
@@ -287,6 +293,11 @@ class Model:
             r._acc()
         for lv in self.wip.values():
             lv.add(0)
+        busy_c = {n: (r.busy_i, r.cap_i, r.q_i) for n, r in self.res.items()}
+        wip_c = {k: lv.integral for k, lv in self.wip.items()}
+        if self.length is None:
+            end = self.finish
+            busy_c, wip_c = self.snap if self.snap else ({n: (0, 0, 0) for n in self.res}, {k: 0 for k in self.wip})
         span = end - self.warmup
         out = {}
         for k in self.wip:
@@ -295,11 +306,12 @@ class Model:
             for lab in self._labels(k):
                 out[f"{k}.left.{lab}"] = self.left[k].get(lab, 0)
             out[f"{k}.in_system_at_end"] = self.wip[k].v
-            out[f"{k}.wip"] = self.wip[k].integral / span
+            out[f"{k}.wip"] = wip_c[k] / span
             obs(out, f"{k}.time_in_system", self.tis[k])
         for n, r in self.res.items():
-            out[f"{n}.utilization"] = r.busy_i / r.cap_i
-            out[f"{n}.queue_length.avg"] = r.q_i / span
+            bi, ci_, qi = busy_c[n]
+            out[f"{n}.utilization"] = bi / ci_
+            out[f"{n}.queue_length.avg"] = qi / span
             out[f"{n}.queue_length.max"] = r.qmax
             obs(out, f"{n}.wait", r.waits)
             out[f"{n}.served"] = r.served
