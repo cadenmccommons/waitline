@@ -12,6 +12,11 @@ impl SplitMix64 {
     }
 }
 
+/// One SplitMix64 step from state `x`: the output for state `x`.
+fn splitmix_step(x: u64) -> u64 {
+    SplitMix64(x).next_u64()
+}
+
 #[derive(Clone, Debug)]
 pub struct Xoshiro {
     pub s: [u64; 4],
@@ -25,10 +30,10 @@ impl Xoshiro {
 
     /// The stream of random call site `site` in replication `rep`.
     pub fn for_site(seed: u64, rep: u32, site: u32) -> Self {
-        let key = seed
-            ^ (rep as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-            ^ (site as u64 + 1).wrapping_mul(0xD1B5_4A32_D192_ED03);
-        let mut sm = SplitMix64(key);
+        let mut h = splitmix_step(seed);
+        h = splitmix_step(h ^ rep as u64);
+        h = splitmix_step(h ^ site as u64);
+        let mut sm = SplitMix64(h);
         let s = [sm.next_u64(), sm.next_u64(), sm.next_u64(), sm.next_u64()];
         Xoshiro { s }
     }
@@ -102,6 +107,26 @@ mod tests {
         for _ in 0..1000 {
             let u = a.uniform();
             assert!((0.0..1.0).contains(&u));
+        }
+    }
+
+    #[test]
+    fn distinct_streams_and_no_xor_collision() {
+        let mut seen = std::collections::HashSet::new();
+        for seed in 0..=9u64 {
+            for rep in 0..2000u32 {
+                for site in 0..100u32 {
+                    let first = Xoshiro::for_site(seed, rep, site).next_u64();
+                    assert!(seen.insert(first), "collision at {seed} {rep} {site}");
+                }
+            }
+        }
+        assert_eq!(seen.len(), 2_000_000);
+        // These two used to share every stream under the XOR mix.
+        for site in 0..100 {
+            let a = Xoshiro::for_site(1, 0, site).next_u64();
+            let b = Xoshiro::for_site(11698534113733411902, 1, site).next_u64();
+            assert_ne!(a, b);
         }
     }
 }

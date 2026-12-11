@@ -69,7 +69,12 @@ fn b2f(b: bool) -> f64 {
     if b { 1.0 } else { 0.0 }
 }
 
+/// `+ 0.0` turns -0.0 into 0.0 (total_cmp orders -0.0 before 0.0).
 fn fold_bin(op: BinOp, a: f64, b: f64) -> f64 {
+    fold_bin_raw(op, a, b) + 0.0
+}
+
+fn fold_bin_raw(op: BinOp, a: f64, b: f64) -> f64 {
     match op {
         BinOp::Add => a + b,
         BinOp::Sub => a - b,
@@ -88,6 +93,10 @@ fn fold_bin(op: BinOp, a: f64, b: f64) -> f64 {
 }
 
 fn fold_func(f: Func, a: &[f64]) -> f64 {
+    fold_func_raw(f, a) + 0.0
+}
+
+fn fold_func_raw(f: Func, a: &[f64]) -> f64 {
     let x = a.first().copied().unwrap_or(0.0);
     match f {
         Func::Min => a.iter().copied().fold(x, f64::min),
@@ -235,7 +244,14 @@ impl<'a> Lw<'a> {
     fn expr(&mut self, e: &Ex, m: Mode) -> Option<Expr> {
         match &e.k {
             ExK::Num(n) => Some(Expr::Num(*n)),
-            ExK::Dur(n, secs) => Some(Expr::Num(self.dur(*n, *secs))),
+            ExK::Dur(n, secs) => {
+                let v = self.dur(*n, *secs);
+                if !v.is_finite() {
+                    self.err(e.sp, "E054", "number is too large");
+                    return None;
+                }
+                Some(Expr::Num(v))
+            }
             ExK::Name(s) => self.name_expr(s, e.sp, m),
             ExK::Now => {
                 if m == Mode::Let {
@@ -262,7 +278,7 @@ impl<'a> Lw<'a> {
             ExK::Neg(a) => {
                 let a = self.expr(a, m)?;
                 Some(match a {
-                    Expr::Num(v) => Expr::Num(-v),
+                    Expr::Num(v) => Expr::Num(-v + 0.0),
                     a => Expr::Neg(bx(a)),
                 })
             }
@@ -628,6 +644,11 @@ impl<'a> Lw<'a> {
             if rate {
                 if let Some(secs) = en.per {
                     vv = vv * self.model_secs() / secs;
+                    if !vv.is_finite() {
+                        self.err(en.v.sp, "E054", "number is too large");
+                        ok = false;
+                        continue;
+                    }
                 }
                 if vv < 0.0 {
                     self.err(en.v.sp, "E042", "rates cannot be negative");

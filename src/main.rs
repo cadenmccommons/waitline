@@ -200,7 +200,13 @@ fn parse(cmd: &str, argv: &[String]) -> Result<Args, Outcome> {
                 }
                 a.common.reps = Some(r);
             }
-            "--seed" => a.common.seed = Some(num(flag, &val)?),
+            "--seed" => {
+                let v: u64 = num(flag, &val)?;
+                if v > 9007199254740992 {
+                    return Err(usage("--seed must be at most 9007199254740992 (2^53)"));
+                }
+                a.common.seed = Some(v);
+            }
             "--threads" => {
                 let t: usize = num(flag, &val)?;
                 if t == 0 {

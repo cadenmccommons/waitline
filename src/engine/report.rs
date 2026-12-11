@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, HashMap};
 /// Metric names in report order, plus the per-source labels that get their own count.
 pub struct Layout {
     pub names: Vec<String>,
-    /// Per source: exit indexes reported as `S.left.LABEL` (empty unless more than one is reachable).
+    /// Per source: exit indexes reported as `S.left.LABEL` (empty when `done` is the only one reachable).
     pub reach: Vec<Vec<u16>>,
 }
 
@@ -68,7 +68,7 @@ impl Layout {
             names.push(format!("{n}.arrived"));
             names.push(format!("{n}.left"));
             let ex = reachable_exits(m, s.entry);
-            let ex = if ex.len() > 1 { ex } else { Vec::new() };
+            let ex = if ex == [0] { Vec::new() } else { ex };
             for &x in &ex {
                 names.push(format!("{n}.left.{}", m.exits[x as usize]));
             }
@@ -165,6 +165,19 @@ pub fn build(m: &Model, layout: &Layout, reps: &[RepOut], seed: u64, nreps: u32)
                 message: format!(
                     "resource {}: the queue keeps growing and utilization is above 95%; \
                      the resource cannot keep up and averages depend on run length",
+                    r.name
+                ),
+                line: Some(r.line),
+            });
+        }
+    }
+    for (ri, r) in m.resources.iter().enumerate() {
+        let n: u64 = reps.iter().map(|x| x.stuck[ri]).sum();
+        if n > 0 {
+            warnings.push(Warning {
+                kind: "stuck",
+                message: format!(
+                    "{n} entities were still waiting for {} when nothing was left to happen",
                     r.name
                 ),
                 line: Some(r.line),
