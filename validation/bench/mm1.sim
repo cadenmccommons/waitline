@@ -1,0 +1,7 @@
+# Single-server exponential queue at utilization 0.9 (mean service 1, mean gap 1/0.9).
+unit min
+arrive customer every exp(1 / 0.9) {
+  use server for exp(1)
+}
+resource server 1
+run 5000 reps 400

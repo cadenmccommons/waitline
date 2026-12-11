@@ -1,0 +1,26 @@
+# Deterministic twin of examples/callcenter.sim (all draws constant, arrivals
+# at fixed gaps that follow the same table, caller type from the arrival time).
+unit min
+
+resource agent schedule { 0h: 2, 6h: 4, 9h: 9, 13h: 6, 17h: 7, 21h: 2 } repeat 24h
+resource specialist 2
+
+arrive call every 60 / (15 + 25 * ((now % 24h) >= 6h) + 50 * ((now % 24h) >= 9h) - 30 * ((now % 24h) >= 13h) + 15 * ((now % 24h) >= 17h) - 55 * ((now % 24h) >= 21h)) {
+  if queue(agent) >= 8 { leave busy_signal }
+  set k = floor(now * 1.37) % 10
+  set vip = k == 0
+  seize agent priority -vip maxwait 3.1 + 4.9 * vip { leave abandoned }
+  record speed_of_answer = age
+  delay 6.3
+  release agent
+  if k % 5 == 1 {
+    use specialist maxwait 10 { leave gave_up_on_specialist } for 8.2
+  }
+  leave resolved
+}
+
+arrive callback every 24.9 {
+  use agent priority 5 for 4.1
+}
+
+run 72h warmup 24h reps 1
