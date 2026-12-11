@@ -1,0 +1,19 @@
+[package]
+name = "waitline"
+version = "0.1.0"
+edition = "2024"
+description = "A discrete-event simulation engine for AI agents: describe a queueing system in a few lines, get statistics back as text"
+license = "MIT"
+readme = "README.md"
+keywords = ["simulation", "queueing", "discrete-event", "mcp", "agents"]
+categories = ["simulation", "command-line-utilities", "science"]
+
+[dependencies]
+libm = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

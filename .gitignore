@@ -1,0 +1,9 @@
+/target
+**/target
+.env
+*.key
+*.pem
+.venv/
+__pycache__/
+.claude/
+*.log
