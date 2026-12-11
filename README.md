@@ -80,7 +80,7 @@ Prior art: SimPy MCP wrappers and YAML-driven simulators exist. I did not find a
 
 ## Install
 
-waitline needs Rust 1.85 or newer (the crate uses edition 2024). There is no published crate yet, so build from a checkout:
+waitline needs a recent stable Rust (the crate uses edition 2024; I build and test it with 1.98). There is no published crate, so build from a checkout:
 
 ```
 cargo install --path .
@@ -115,13 +115,13 @@ waitline 0.1.0 | examples/coffee.sim | run 480 min x 200 reps | warmup 0 | seed 
 barista.utilization  mean 0.4535 ±0.004202  min 0.3448  max 0.53  (200 replications)
 ```
 
-Ask for the chance that a condition holds in a replication, with a 95% interval:
+Ask for the chance that a condition holds, here that a day's average time in the shop is over 10 minutes, with a 95% interval:
 
 ```
-$ waitline run examples/coffee.sim --set baristas=2 --chance 'customer.time_in_system.mean > 5' --reps 200
+$ waitline run examples/coffee.sim --chance 'customer.time_in_system.mean > 10' --reps 200
 ...
 chance
-  customer.time_in_system.mean > 5: 0 (95% CI 0 to 0.0188; 0 of 200 replications)
+  customer.time_in_system.mean > 10: 0.295 (95% CI 0.236 to 0.362; 59 of 200 replications)
 ```
 
 `--json` prints the same results as JSON, with `--per-rep` adding every replication:
