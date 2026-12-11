@@ -108,7 +108,12 @@ pub enum Arrivals {
 #[derive(Debug, Clone, PartialEq)]
 pub enum RunSpec {
     /// `run D [warmup W]`
-    For { length: f64, warmup: f64, reps: u32, seed: u64 },
+    For {
+        length: f64,
+        warmup: f64,
+        reps: u32,
+        seed: u64,
+    },
     /// `run until done`
     UntilDone { reps: u32, seed: u64 },
 }
@@ -122,18 +127,41 @@ pub struct Instr {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Op {
-    Seize { res: u16, qty: u32, priority: Expr, maxwait: Option<MaxWait> },
+    Seize {
+        res: u16,
+        qty: u32,
+        priority: Expr,
+        maxwait: Option<MaxWait>,
+    },
     Delay(Expr),
-    Release { res: u16, qty: u32 },
-    Set { attr: u16, value: Expr },
-    Record { record: u16, value: Expr },
+    Release {
+        res: u16,
+        qty: u32,
+    },
+    Set {
+        attr: u16,
+        value: Expr,
+    },
+    Record {
+        record: u16,
+        value: Expr,
+    },
     /// Draw u in [0, 1) from `site`; jump to the first arm whose cumulative
     /// probability exceeds u, or to `otherwise`.
-    Branch { site: u32, arms: Vec<(f64, Pc)>, otherwise: Pc },
+    Branch {
+        site: u32,
+        arms: Vec<(f64, Pc)>,
+        otherwise: Pc,
+    },
     /// Jump to `target` when `cond` evaluates to 0; otherwise fall through.
-    JumpIfNot { cond: Expr, target: Pc },
+    JumpIfNot {
+        cond: Expr,
+        target: Pc,
+    },
     Jump(Pc),
-    Leave { exit: u16 },
+    Leave {
+        exit: u16,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -159,7 +187,10 @@ pub enum Expr {
     Not(Box<Expr>),
     Bin(BinOp, Box<Expr>, Box<Expr>),
     Call(Func, Vec<Expr>),
-    Draw { site: u32, dist: Dist },
+    Draw {
+        site: u32,
+        dist: Dist,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -191,14 +222,41 @@ pub enum Func {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Dist {
-    Exp { mean: Box<Expr> },
-    Uniform { lo: Box<Expr>, hi: Box<Expr> },
-    Tri { lo: Box<Expr>, mode: Box<Expr>, hi: Box<Expr> },
-    Normal { mean: Box<Expr>, sd: Box<Expr> },
-    Lognormal { mean: Box<Expr>, sd: Box<Expr> },
-    Erlang { mean: Box<Expr>, k: Box<Expr> },
-    Gamma { shape: Box<Expr>, scale: Box<Expr> },
-    Weibull { shape: Box<Expr>, scale: Box<Expr> },
+    Exp {
+        mean: Box<Expr>,
+    },
+    Uniform {
+        lo: Box<Expr>,
+        hi: Box<Expr>,
+    },
+    Tri {
+        lo: Box<Expr>,
+        mode: Box<Expr>,
+        hi: Box<Expr>,
+    },
+    Normal {
+        mean: Box<Expr>,
+        sd: Box<Expr>,
+    },
+    Lognormal {
+        mean: Box<Expr>,
+        sd: Box<Expr>,
+    },
+    Erlang {
+        mean: Box<Expr>,
+        k: Box<Expr>,
+    },
+    Gamma {
+        shape: Box<Expr>,
+        scale: Box<Expr>,
+    },
+    Weibull {
+        shape: Box<Expr>,
+        scale: Box<Expr>,
+    },
     /// `weights` are positive and already normalised to sum to 1.
-    Pick { values: Vec<Expr>, weights: Vec<f64> },
+    Pick {
+        values: Vec<Expr>,
+        weights: Vec<f64>,
+    },
 }

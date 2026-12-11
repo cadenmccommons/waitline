@@ -887,11 +887,10 @@ impl<'a> Sim<'a> {
                 otherwise,
             } => {
                 let u = self.rng[*site as usize].uniform();
-                let mut cum = 0.0;
                 let mut target = *otherwise;
                 for (p, t) in arms {
-                    cum += p;
-                    if u < cum {
+                    // `p` is cumulative (see ir.rs).
+                    if u < *p {
                         target = *t;
                         break;
                     }
