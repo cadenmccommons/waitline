@@ -158,6 +158,10 @@ pub fn mean_hw(values: &[f64]) -> (u32, f64, Option<f64>) {
     if n == 0 {
         return (0, f64::NAN, None);
     }
+    // Identical values: report them exactly, with no rounding noise in the mean or interval.
+    if n >= 2 && v.iter().all(|x| *x == v[0]) {
+        return (n as u32, v[0], Some(0.0));
+    }
     let mean = v.iter().sum::<f64>() / n as f64;
     if n < 2 {
         return (n as u32, mean, None);
@@ -174,6 +178,12 @@ pub fn mean_hw(values: &[f64]) -> (u32, f64, Option<f64>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn identical_values_have_zero_half_width() {
+        let (n, mean, hw) = mean_hw(&[0.4; 100]);
+        assert_eq!((n, mean, hw), (100, 0.4, Some(0.0)));
+    }
 
     #[test]
     fn t_quantiles() {
