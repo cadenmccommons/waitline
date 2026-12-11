@@ -3,9 +3,9 @@ A: baristas=1 (baseline)
 B: baristas=2
 
 metric                         A        B        B-A
-customer.left                  230.7    235.6    4.9 ±1.395 *
-customer.time_in_system.mean   8.851    2.093    -6.759 ±1.175 *
-barista.utilization            0.8813   0.4497   -0.4316 ±0.006897 *
-barista.queue_length.avg       3.553    0.1312   -3.421 ±0.6303 *
-barista.wait.mean              7.032    0.2628   -6.769 ±1.174 *
+customer.left                  236      241.6    5.62 ±1.747 *
+customer.time_in_system.mean   9.199    2.107    -7.092 ±0.9295 *
+barista.utilization            0.9006   0.4612   -0.4395 ±0.006496 *
+barista.queue_length.avg       3.822    0.1422   -3.679 ±0.5281 *
+barista.wait.mean              7.388    0.2787   -7.109 ±0.9306 *
 * difference is distinguishable from 0 at 95% confidence

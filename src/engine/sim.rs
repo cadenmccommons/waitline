@@ -148,6 +148,8 @@ pub struct RepOut {
     pub clamped: BTreeMap<u32, u64>,
     pub held: BTreeMap<u32, u64>,
     pub growing: Vec<bool>,
+    /// Entities still waiting at the end of a `run until done` replication, per resource.
+    pub stuck: Vec<u64>,
 }
 
 pub struct Sim<'a> {
@@ -183,6 +185,15 @@ pub struct Sim<'a> {
     until_done: bool,
     trace: Option<Tracer>,
     stop: bool,
+    /// Non-capacity events in the calendar (stale timeouts included).
+    live_events: u64,
+    /// Time of the last event that was not a capacity change.
+    last_event: f64,
+    /// Last time anything happened that could unblock an entity (non-capacity event or
+    /// a change of a non-repeating schedule).
+    quiet_since: f64,
+    /// Longest repeat period of any capacity schedule, 0 if none repeats.
+    max_period: f64,
 }
 
 fn table_at(t: &Table, time: f64) -> f64 {
@@ -303,6 +314,17 @@ impl<'a> Sim<'a> {
                 from,
             }),
             stop: false,
+            live_events: 0,
+            last_event: 0.0,
+            quiet_since: 0.0,
+            max_period: m
+                .resources
+                .iter()
+                .filter_map(|r| match &r.capacity {
+                    Capacity::Schedule(t) => t.period,
+                    _ => None,
+                })
+                .fold(0.0, f64::max),
         }
     }
 
@@ -342,6 +364,9 @@ impl<'a> Sim<'a> {
     #[inline]
     fn push_event(&mut self, time: f64, kind: u8, a: u32) -> u64 {
         self.seq += 1;
+        if kind != CAPACITY {
+            self.live_events += 1;
+        }
         self.heap.push(Event {
             time,
             seq: self.seq,
@@ -414,7 +439,7 @@ impl<'a> Sim<'a> {
 
     fn finite(&self, v: f64, what: &str) -> Res<f64> {
         if v.is_finite() {
-            Ok(v)
+            Ok(v + 0.0) // + 0.0 turns -0.0 into 0.0, which total_cmp would order first
         } else {
             fail(format!("{what} is not a finite number ({v})"))
         }
@@ -686,6 +711,14 @@ impl<'a> Sim<'a> {
             self.held.resize(self.held.len() + self.nres, 0);
             (self.ents.len() - 1) as u32
         };
+        let eu = e as usize;
+        self.attrs[eu * self.nattr..(eu + 1) * self.nattr].fill(0.0);
+        debug_assert!(
+            self.held[eu * self.nres..(eu + 1) * self.nres]
+                .iter()
+                .all(|&h| h == 0)
+        );
+        self.held[eu * self.nres..(eu + 1) * self.nres].fill(0);
         let ent = &mut self.ents[e as usize];
         ent.src = s as u16;
         ent.id = id;
@@ -1036,6 +1069,9 @@ impl<'a> Sim<'a> {
             let w = format!("capacity {} {} -> {}", m.resources[r].name, old, new);
             self.tlog(NONE, m.resources[r].line, w);
         }
+        if t.period.is_none() {
+            self.quiet_since = self.now;
+        }
         self.advance_sched(r);
         self.serve(r);
     }
@@ -1089,7 +1125,13 @@ impl<'a> Sim<'a> {
             if ev.time >= self.length {
                 break;
             }
+            if self.until_done && self.pending_arr == 0 && self.settled(ev.time) {
+                break;
+            }
             self.heap.pop();
+            if ev.kind != CAPACITY {
+                self.live_events -= 1;
+            }
             self.events += 1;
             if !self.warmed && ev.time >= self.warmup {
                 self.advance(self.warmup);
@@ -1119,8 +1161,9 @@ impl<'a> Sim<'a> {
                 TIMEOUT => self.timeout(ev.a, ev.seq)?,
                 _ => self.capacity_event(ev.a as usize),
             }
-            if self.until_done && self.live_total == 0 && self.pending_arr == 0 {
-                break;
+            if ev.kind != CAPACITY {
+                self.last_event = ev.time;
+                self.quiet_since = ev.time;
             }
         }
         // finish
@@ -1141,6 +1184,27 @@ impl<'a> Sim<'a> {
             self.advance(end);
         }
         Ok(())
+    }
+
+    /// `run until done` with no arrivals pending: nothing is left to happen when no
+    /// entities remain, or when only capacity changes are left and a full period of the
+    /// longest repeating schedule has passed since anything else happened.
+    fn settled(&self, next: f64) -> bool {
+        if self.live_total == 0 {
+            return true;
+        }
+        self.live_events == 0
+            && self.max_period > 0.0
+            && next > self.quiet_since + self.max_period
+            && self
+                .m
+                .resources
+                .iter()
+                .zip(&self.res)
+                .all(|(r, rs)| match &r.capacity {
+                    Capacity::Schedule(t) => t.period.is_some() || rs.sdone,
+                    _ => true,
+                })
     }
 
     fn snapshot_mid(&mut self) {
@@ -1190,7 +1254,7 @@ impl<'a> Sim<'a> {
             v.extend_from_slice(&summarize(r));
         }
         if self.until_done {
-            v.push(self.now);
+            v.push(self.last_event);
         }
         debug_assert_eq!(v.len(), layout.names.len());
         let _ = m;
@@ -1200,6 +1264,11 @@ impl<'a> Sim<'a> {
             clamped: std::mem::take(&mut self.clamped),
             held: std::mem::take(&mut self.held_leave),
             growing,
+            stuck: self
+                .res
+                .iter()
+                .map(|r| if self.until_done { r.qlen as u64 } else { 0 })
+                .collect(),
         }
     }
 

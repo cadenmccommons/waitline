@@ -27,7 +27,7 @@ run 8h reps 1000
 | `arrive NAME every EXPR [first EXPR] [limit N] [until D] { steps }` | Creates a `NAME` entity, then waits `EXPR` before the next. `EXPR` is re-evaluated each time, so `exp(2)` gives random gaps. |
 | `arrive NAME rate { T: R, ... } [repeat D] [limit N] [until D] { steps }` | Random (Poisson) arrivals at a rate that changes over time. `R` is `20 per h` or a bare number (per model unit). Same table rules as `schedule`. |
 | `process NAME { steps }` | A named sequence of steps, reached with `goto NAME`. |
-| `run D [warmup D] [reps N] [seed N]` | Simulate `D` of model time, `N` independent replications (default 100, seed 1). Statistics ignore everything before `warmup`. |
+| `run D [warmup D] [reps N] [seed N]` | Simulate `D` of model time, `N` independent replications (default 100, seed 1). Statistics are reset at `warmup`. `seed` is a whole number from 0 to 9007199254740992 (2^53); `--seed` has the same limit. |
 | `run until done [reps N] [seed N]` | Run until nothing is left to happen. Every `arrive` needs a `limit` or `until`. Reports the finish time. |
 
 Exactly one `run` statement is required.
@@ -72,7 +72,7 @@ A duration is a number followed by a unit and is converted to the model unit. A 
 
 ## Random draws
 
-Each call draws a fresh value. Arguments can be any expression.
+Each call draws a fresh value. Arguments can be any expression, except `pick` weights, which are constants.
 
 | Call | Distribution |
 |---|---|

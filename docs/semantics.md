@@ -6,6 +6,8 @@ What waitline computes, precisely. The language itself is in [reference.md](refe
 
 - Time is a 64-bit float in the model unit, starting at 0.
 - Events are processed in time order. Events at the same time are processed in the order they were scheduled.
+- An event scheduled exactly at the end of the run is not processed.
+- If a `maxwait` timeout and the release that would serve the entity fall at the same instant, whichever event was scheduled first wins.
 - An entity runs its steps without time passing until it reaches a `delay`, a `seize` it cannot satisfy, or `leave`.
 - When units of a resource become free (a `release`, a `leave` while holding units, a capacity increase, or a queued entity giving up), the queue is served from the head for as long as the head entity's request fits.
 - A request that fits and finds an empty queue is granted immediately. A request never jumps a non-empty queue, except by `priority`.
@@ -20,6 +22,7 @@ What waitline computes, precisely. The language itself is in [reference.md](refe
 
 - `seize R N`: `N` must not exceed the largest capacity `R` ever has (model error otherwise).
 - Capacity schedules: when capacity drops below the number of busy units, busy units finish normally; no new requests are granted until busy units fall below the new capacity.
+- A `maxwait` expression is evaluated on every `seize` that has one, even when the request is granted at once, so the site's random stream does not depend on congestion.
 - `release R N` when the entity holds fewer than `N` units of `R` stops the simulation with an error naming the line.
 - `leave` while holding units releases them and is counted in a warning.
 
@@ -27,13 +30,15 @@ What waitline computes, precisely. The language itself is in [reference.md](refe
 
 - A negative `delay`, `maxwait` or arrival gap is treated as 0 and counted per source line in the `clamped` warning.
 - A distribution called with invalid arguments (for example `exp` with a mean that is not positive, `uniform` with `lo > hi`) stops the simulation with an error naming the line. Arguments that are constants are checked before the run.
+- Division or remainder by zero stops the simulation with an error naming the line.
+- In `run until done`, the run ends when no arrivals are pending and either no entities remain, or the only events left are capacity changes and one full schedule period (the longest period of any repeating schedule) has passed since the last event that was not a capacity change. Entities still waiting at that point are counted in `in_system_at_end` and reported in a `stuck` warning. A `run until done` replication that ends with entities waiting under fixed capacity gets the same warning.
 - More than 1,000,000 consecutive events without time advancing stops the simulation with an error (a loop with no delay).
 - More than 5,000,000 entities in the system at once stops the simulation with an error (an overloaded model).
 
 ## Random numbers and determinism
 
 - Every random call site in the source (each distribution call, each `branch`, each `rate` table) has its own stream, numbered in source order.
-- The stream for a site in a replication is a xoshiro256++ generator whose state is filled by SplitMix64 from a mix of `(seed, replication index, site number)`.
+- The stream for a site in a replication is a xoshiro256++ generator whose state is filled by SplitMix64 from the three values absorbed in turn: `h = splitmix_step(seed)`, then `h = splitmix_step(h ^ replication)`, then `h = splitmix_step(h ^ site)`, where `splitmix_step(x)` is the output of one SplitMix64 step from state `x` (the output function applied to `x + 0x9E3779B97F4A7C15`). A SplitMix64 generator started at `h` supplies the four state words.
 - Uniform floats use the top 53 bits. Transcendental functions come from the pure-Rust `libm` crate, not the platform's C library.
 - Consequences: the same model, parameters, seed and replication count give bit-identical results on every platform and for every thread count. Changing a `let` value does not change which random numbers any site receives, so `compare` runs all scenarios on common random numbers.
 
@@ -43,7 +48,7 @@ All statistics cover the interval from `warmup` to the end of the run. At the wa
 
 Per arrival name:
 - `arrived`: entities created.
-- `left`: entities that left, in total and per `leave` label.
+- `left`: entities that left, in total and per `leave` label (every label the steps can reach, unless `done` is the only one).
 - `in_system_at_end`: entities still in the system when the run ended.
 - `time_in_system`: for each entity that left, the time from its arrival to its `leave` (the full time, even if it arrived before warm-up).
 - `wip`: time-average number of entities in the system.
@@ -51,12 +56,12 @@ Per arrival name:
 Per resource:
 - `utilization`: time-integral of busy units divided by time-integral of capacity.
 - `queue_length`: time-average and maximum number of waiting entities.
-- `wait`: for each granted `seize`, the time from request to grant (0 if immediate).
+- `wait`: for each granted `seize`, the time from request to grant (0 if immediate). A request made before warm-up and granted after it counts with its full wait.
 - `served`: granted requests. `reneged`: requests that gave up through `maxwait`.
 
 Per `record` name: the observations recorded.
 
-For `run until done`: `finish_time`, the time of the last event.
+For `run until done`: `finish_time`, the time of the last event that was not a capacity change (0 if there was none).
 
 Observation statistics (`time_in_system`, `wait`, records) report count, mean, standard deviation, min, max and the 50th, 90th and 99th percentiles. Percentiles use linear interpolation between order statistics (the same rule as NumPy's default).
 
@@ -72,3 +77,6 @@ Each replication produces one value per statistic. The report gives the mean of 
 - `held_at_leave`: entities that left while holding units.
 - `growing_queue`: a resource whose average queue length in the second half of the measured interval is more than 1.5 times the first half in at least 90% of replications, with utilization above 0.95. This means the resource cannot keep up and averages depend on run length.
 - `few_reps`: fewer than 10 replications.
+- `stuck`: a `run until done` that ended with entities still waiting for a resource ("N entities were still waiting for RESOURCE when nothing was left to happen"), one warning per resource.
+
+Warning counts cover the whole run including warm-up and are summed over replications.
