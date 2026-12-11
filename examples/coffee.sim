@@ -1,0 +1,11 @@
+# Coffee shop: is a second barista worth it?
+unit min
+let baristas = 1
+
+resource barista baristas
+
+arrive customer every exp(2) {
+  use barista for tri(1, 1.5, 3)
+}
+
+run 8h reps 1000
