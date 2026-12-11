@@ -1,4 +1,4 @@
-waitline 0.1.0 | examples/coffee.sim | run 480 min x 50 reps | warmup 0 | seed 1 | times in min
+waitline 0.1.0 | examples/coffee.sim | run 480 min x 50 reps | warmup 0 | seed 1 | times in min | ± = 95% CI
 params: baristas=1
 
 customer

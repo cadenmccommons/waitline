@@ -20,31 +20,37 @@ exit codes: 0 ok, 1 model errors, 2 bad command line, 3 failed while running
 ";
 
 const RUN_HELP: &str = "usage: waitline run FILE [options]
-  --set NAME=VALUE   override a `let` (repeatable)
+  --set NAME=VALUE   override a `let` (repeatable); VALUE is a plain number in the model
+                     unit (not only an integer; no unit suffix such as 2h)
   --reps N           replications (default: the model's)
   --seed N           random seed (default: the model's)
   --threads N        worker threads (never changes results)
+  --metric NAME      show only this metric, or every metric under this dotted prefix (repeatable)
+  --chance 'M OP V'  chance that metric M OP V holds in a replication, with a 95% interval;
+                     OP is < <= > >=, V a plain number in the model unit, e.g.
+                     --chance 'finish_time > 1560' (repeatable)
   --per-rep          with --json: include every replication's value
   --json             machine-readable output
 ";
 
 const CHECK_HELP: &str = "usage: waitline check FILE [options]
-  --set NAME=VALUE   override a `let` (repeatable)
+  --set NAME=VALUE   override a `let` (repeatable); a plain number in the model unit
   --json             machine-readable output
 ";
 
 const COMPARE_HELP: &str = "usage: waitline compare FILE --vary NAME=V1,V2,... [options]
-  --vary NAME=LIST   values: comma list and/or inclusive integer ranges A..B (e.g. 1,3 or 1..4).
+  --vary NAME=LIST   values: plain numbers in the model unit (no unit suffix), as a comma list
+                     and/or inclusive integer ranges A..B (e.g. 1,2.5 or 1..4).
                      Repeat for every combination (first flag varies slowest, max 64).
                      The first combination is the baseline.
-  --set NAME=VALUE   override a `let` for all scenarios (repeatable)
+  --set NAME=VALUE   override a `let` for all scenarios (repeatable); a plain number in the model unit
   --reps N, --seed N, --threads N, --json   as for run
   --metric NAME      show only this metric, or every metric under this dotted prefix (repeatable)
   --all              show every metric
 ";
 
 const TRACE_HELP: &str = "usage: waitline trace FILE [options]
-  --set NAME=VALUE   override a `let` (repeatable)
+  --set NAME=VALUE   override a `let` (repeatable); a plain number in the model unit
   --seed N           random seed (default: the model's)
   --rep N            replication to trace, 0-based (default 0)
   --limit N          maximum events (default 200)
@@ -61,6 +67,7 @@ struct Args {
     per_rep: bool,
     vary: Vec<(String, Vec<f64>)>,
     metrics: Vec<String>,
+    chance: Vec<String>,
     all: bool,
     rep: u32,
     limit: usize,
@@ -124,6 +131,8 @@ fn allowed(cmd: &str) -> &'static [&'static str] {
             "--threads=",
             "--json",
             "--per-rep",
+            "--metric=",
+            "--chance=",
         ],
         "check" => &["--set=", "--json"],
         "compare" => &[
@@ -193,6 +202,7 @@ fn parse(cmd: &str, argv: &[String]) -> Result<Args, Outcome> {
                 a.vary.push((n.to_string(), parse_list(v)?));
             }
             "--metric" => a.metrics.push(val),
+            "--chance" => a.chance.push(val),
             "--reps" => {
                 let r: u32 = num(flag, &val)?;
                 if r == 0 {
@@ -299,7 +309,14 @@ fn dispatch(args: &[String]) -> Outcome {
     };
     let c = &a.common;
     match cmd {
-        "run" => app::run(&src, &name, c, a.per_rep),
+        "run" => {
+            let c = Common {
+                metrics: a.metrics.clone(),
+                chance: a.chance.clone(),
+                ..c.clone()
+            };
+            app::run(&src, &name, &c, a.per_rep)
+        }
         "check" => app::check(&src, &name, &c.sets, c.json),
         "compare" => app::compare(&src, &name, &a.vary, &a.metrics, a.all, c),
         _ => app::trace(&src, &name, &c.sets, c.seed, a.rep, a.limit, a.from, c.json),

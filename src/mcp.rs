@@ -19,7 +19,7 @@ const MAX_LINE: usize = 8 << 20;
 const MAX_REPS: u64 = 100_000;
 const MAX_LIMIT: u64 = 10_000;
 const MAX_SCENARIOS: usize = 64;
-const INSTRUCTIONS: &str = "waitline simulates queueing systems. Call `docs` once before writing a model: it returns the model language reference. Then use `check`, `run`, `compare` and `trace`.";
+const INSTRUCTIONS: &str = "waitline simulates queueing systems. Call `docs` once before writing a model: it has the language reference and the CLI flags. `check` validates a model without running it. `compare` runs scenarios on the same random numbers; use it to compare options. Tool arguments `set`, `vary`, `reps`, `seed`, `chance`, `metrics` correspond to the CLI flags --set, --vary, --reps, --seed, --chance, --metric shown in `docs`.";
 
 type Rpc<T> = Result<T, (i64, String, Option<Value>)>;
 type Reply = Rpc<Value>;
@@ -41,7 +41,7 @@ fn server_info() -> Value {
 fn tools() -> Value {
     let model = json!({"type": "string", "description": "Model source text"});
     let path = json!({"type": "string", "description": "Model file to read instead of model"});
-    let set = json!({"type": "object", "additionalProperties": {"type": "number"}, "description": "Override `let` values: name -> number"});
+    let set = json!({"type": "object", "additionalProperties": {"type": "number"}, "description": "Override `let` values: name -> plain number in the model unit"});
     let reps = json!({"type": "integer", "description": "Replications (max 100000)"});
     let seed = json!({"type": "integer", "description": "Random seed"});
     let js = json!({"type": "boolean", "description": "JSON output (default false)"});
@@ -65,7 +65,9 @@ fn tools() -> Value {
         tool(
             "run",
             "Simulate a model and return statistics.",
-            json!({"model": model, "path": path, "set": set, "reps": reps, "seed": seed, "json": js})
+            json!({"model": model, "path": path, "set": set, "reps": reps, "seed": seed, "json": js,
+                "metrics": {"type": "array", "items": {"type": "string"}, "description": "Show only these metrics (exact name or dotted prefix)"},
+                "chance": {"type": "array", "items": {"type": "string"}, "description": "Conditions 'METRIC OP VALUE', OP one of < <= > >=, VALUE a plain number in the model unit, e.g. 'finish_time > 1560'; reports the chance with a 95% interval"}})
         ),
         tool(
             "compare",
@@ -99,7 +101,9 @@ fn allowed(tool: &str) -> &'static [&'static str] {
     match tool {
         "docs" => &[],
         "check" => &["model", "path", "set"],
-        "run" => &["model", "path", "set", "reps", "seed", "json"],
+        "run" => &[
+            "model", "path", "set", "reps", "seed", "json", "metrics", "chance",
+        ],
         "compare" => &[
             "model", "path", "set", "reps", "seed", "json", "vary", "metrics", "all",
         ],
@@ -125,6 +129,20 @@ fn boolean(a: &Map<String, Value>, k: &str) -> Rpc<bool> {
         None | Some(Value::Null) => Ok(false),
         Some(Value::Bool(b)) => Ok(*b),
         Some(_) => bad(format!("`{k}` must be a boolean")),
+    }
+}
+
+fn strings(a: &Map<String, Value>, k: &str) -> Rpc<Vec<String>> {
+    match a.get(k) {
+        None | Some(Value::Null) => Ok(vec![]),
+        Some(Value::Array(xs)) => xs
+            .iter()
+            .map(|x| match x.as_str() {
+                Some(s) => Ok(s.to_string()),
+                None => bad(format!("`{k}` must be an array of strings")),
+            })
+            .collect(),
+        Some(_) => bad(format!("`{k}` must be an array of strings")),
     }
 }
 
@@ -176,16 +194,18 @@ fn call(tool: &str, a: &Map<String, Value>) -> Reply {
         return bad("`reps` must be at least 1");
     }
     let seed = uint(a, "seed", u64::MAX)?;
+    let metrics = strings(a, "metrics")?;
     let common = Common {
         sets: sets.clone(),
         reps: reps.map(|r| r as u32),
         seed,
         threads: None,
         json,
+        metrics: metrics.clone(),
+        chance: strings(a, "chance")?,
     };
     // Validate every argument before reading the file, so a bad call fails the same way each time.
     let mut vary = vec![];
-    let mut metrics = vec![];
     let (mut all, mut rep, mut limit, mut from) = (false, 0u32, 200usize, 0.0);
     if tool == "compare" {
         match a.get("vary") {
@@ -212,18 +232,6 @@ fn call(tool: &str, a: &Map<String, Value>) -> Reply {
                 }
             }
             _ => return bad("`vary` must be a non-empty object of name -> array of numbers"),
-        }
-        match a.get("metrics") {
-            None | Some(Value::Null) => {}
-            Some(Value::Array(ms)) => {
-                for m in ms {
-                    match m.as_str() {
-                        Some(s) => metrics.push(s.to_string()),
-                        None => return bad("`metrics` must be an array of strings"),
-                    }
-                }
-            }
-            Some(_) => return bad("`metrics` must be an array of strings"),
         }
         all = boolean(a, "all")?;
     }
@@ -389,7 +397,19 @@ impl Server {
                     Some(Value::Object(a)) => a,
                     Some(_) => return bad("params.arguments must be an object"),
                 };
-                call(name, args)?
+                // Bad arguments come back as a tool error so the calling model can correct itself.
+                match call(name, args) {
+                    Err((-32602, m, _)) => {
+                        let valid = allowed(name);
+                        let valid = if valid.is_empty() {
+                            "none".to_string()
+                        } else {
+                            valid.join(", ")
+                        };
+                        text(format!("{m}. Valid arguments for `{name}`: {valid}."), true)
+                    }
+                    r => r?,
+                }
             }
         };
         if modern {

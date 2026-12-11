@@ -34,11 +34,11 @@ Every tool except `docs` takes `model` (the model source text) or `path` (a file
 |---|---|
 | `docs` | none. Returns the language reference; the agent should call it once before writing a model. |
 | `check` | `model`/`path`, `set` |
-| `run` | `model`/`path`, `set` (object name -> number), `reps` (max 100000), `seed`, `json` (default false) |
+| `run` | `model`/`path`, `set` (object name -> number), `reps` (max 100000), `seed`, `metrics` (array of names or dotted prefixes: show only these), `chance` (array of `'METRIC OP VALUE'` strings, e.g. `finish_time > 1560`: chance with a 95% interval), `json` (default false) |
 | `compare` | `model`/`path`, `vary` (object name -> array of numbers, at most 64 scenarios), `set`, `metrics` (array of strings), `all`, `reps`, `seed`, `json` |
 | `trace` | `model`/`path`, `set`, `seed`, `rep` (default 0), `limit` (default 200, max 10000), `from` (default 0), `json` |
 
-A model with errors is a tool-level error: the result has `isError: true` and the text is the rendered diagnostics, so the agent can fix the model. Bad arguments (wrong type, both or neither of `model`/`path`, unknown tool or argument, a limit exceeded) are JSON-RPC `-32602` errors. Warnings from a successful call follow the output after a blank line.
+A model with errors is a tool-level error: the result has `isError: true` and the text is the rendered diagnostics, so the agent can fix the model. Bad arguments (wrong type, missing, both or neither of `model`/`path`, an unknown argument, `reps` or `limit` out of range, a bad `chance` condition or unknown metric name) are also tool-level errors: `isError: true`, with a message that names the tool's valid arguments, so the calling model can correct itself. JSON-RPC `-32602` is kept for an unknown tool name and for a `tools/call` whose `params` are structurally invalid (no `name`, or `arguments` not an object). Warnings from a successful call follow the output after a blank line.
 
 ## Example exchange
 
