@@ -8,13 +8,13 @@ Same replications and run length on both sides. SimPy runs in one process on one
 
 | Case | Work | waitline 1 thread | waitline default threads | SimPy | SimPy / waitline (1 thread) | SimPy / waitline (default) |
 |---|---|---|---|---|---|---|
-| M/M/1, utilization 0.9 | 400 reps | 0.299 s | 0.028 s | 8.48 s | 28x | 304x |
-| clinic.sim | 300 reps | 0.052 s | 0.006 s | 2.02 s | 39x | 320x |
+| M/M/1, utilization 0.9 | 400 reps | 0.296 s | 0.030 s | 8.32 s | 28x | 282x |
+| clinic.sim | 300 reps | 0.059 s | 0.007 s | 1.98 s | 33x | 283x |
 
 | Case | Arrivals simulated | waitline arrivals/s (1 thread) | SimPy arrivals/s | waitline events/s (1 thread) | SimPy steps/s |
 |---|---|---|---|---|---|
-| M/M/1, utilization 0.9 | 1.8e+06 | 6.01e+06 | 2.12e+05 | 1.74e+07 | 1.27e+06 |
-| clinic.sim | 8.18e+04 | 1.58e+06 | 4.04e+04 | 9.5e+06 | 4.4e+05 |
+| M/M/1, utilization 0.9 | 1.8e+06 | 6.07e+06 | 2.16e+05 | 1.76e+07 | 1.3e+06 |
+| clinic.sim | 8.18e+04 | 1.38e+06 | 4.13e+04 | 8.3e+06 | 4.49e+05 |
 
 ### Long run: start-up noise removed
 
@@ -22,8 +22,8 @@ One M/M/1 replication of 8,000,000 time units (`validation/bench/mm1_long.sim`, 
 
 | Tool | Wall time | Customers | Events | Events/s | Customers/s |
 |---|---|---|---|---|---|
-| waitline (1 thread) | 1.33 s | 7.2e+06 | 2.09e+07 | 1.57e+07 | 5.43e+06 |
-| SimPy | 34.28 s | 7.2e+06 (same model; SimPy draws its own stream) | 4.32e+07 (`Environment.step` calls) | 1.26e+06 | 2.1e+05 |
+| waitline (1 thread) | 1.34 s | 7.2e+06 | 2.09e+07 | 1.56e+07 | 5.39e+06 |
+| SimPy | 34.96 s | 7.2e+06 (same model; SimPy draws its own stream) | 4.32e+07 (`Environment.step` calls) | 1.24e+06 | 2.06e+05 |
 
 Wall-time ratio SimPy / waitline: 26x. Events are different units in the two tools (SimPy also schedules process start-up, request and process-end events), so compare the wall time and customers/s, not events/s across tools.
 
@@ -33,9 +33,9 @@ Arrivals are entities created (for the clinic, only those in the measured window
 
 | Measure | waitline | SimPy |
 |---|---|---|
-| Installed size | binary 1,095,264 bytes (1.10 MB) | venv with only simpy 203,353 bytes + Python installation 110,237,680 bytes = 110,441,033 bytes (110 MB) |
-| Cold start, median of 20 | `waitline run examples/coffee.sim --reps 1`: 0.8 ms | `import simpy`: 39.3 ms; import + one replication of coffee: 42.7 ms (bare interpreter 10.5 ms) |
-| Peak memory, M/M/1 400 reps x 5000 | `--threads 1`: 3.8 MB; default threads: 6.7 MB | 30.9 MB |
+| Installed size | binary 1,119,840 bytes (1.12 MB) | venv with only simpy 203,353 bytes + Python installation 110,237,680 bytes = 110,441,033 bytes (110 MB) |
+| Cold start, median of 20 | `waitline run examples/coffee.sim --reps 1`: 0.9 ms | `import simpy`: 39.0 ms; import + one replication of coffee: 41.2 ms (bare interpreter 10.8 ms) |
+| Peak memory, M/M/1 400 reps x 5000 | `--threads 1`: 3.9 MB; default threads: 6.6 MB | 30.5 MB |
 
 For reference, the venv with simpy, numpy and scipy that the validation twins use is 178,652,149 bytes on top of the same interpreter. Interpreter used: `~/.local/share/uv/python/cpython-3.13.14-linux-x86_64-gnu` (uv-managed CPython 3.13 with its standard library).
 
