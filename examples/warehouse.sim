@@ -9,11 +9,16 @@
 #
 # Question it answers: what is the finish time of the batch, and is the
 # bottleneck the packers or the dock doors?
+#
+# Try: waitline compare examples/warehouse.sim --vary packers=3,4,5 --vary docks=4,6
+#  (which one shortens the finish time?)
 unit min
 
 resource picker schedule { 0: 4, 90: 6 }
-resource packer 3
-resource dock 4
+let packers = 3
+resource packer packers
+let docks = 4
+resource dock docks
 
 arrive order every 0 first 0 limit 300 {
   set bulky = 0

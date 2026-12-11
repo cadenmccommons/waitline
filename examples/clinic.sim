@@ -10,9 +10,13 @@
 # Question it answers: how often do patients leave unseen (balked / lwbs), and
 # how long do critical patients wait for a team, with doctors on a 24 h shift
 # pattern (2 at night, 4 by day, 3 in the evening)?
+#
+# Try: waitline compare examples/clinic.sim --vary nurses=1,2
+#  (does a second triage nurse cut the walk-outs?)
 unit min
 
-resource nurse 1
+let nurses = 1
+resource nurse nurses
 resource doctor schedule { 0h: 2, 8h: 4, 16h: 3 } repeat 24h
 
 # walk-ins: quiet night, busy day, medium evening

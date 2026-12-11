@@ -8,13 +8,24 @@ Same replications and run length on both sides. SimPy runs in one process on one
 
 | Case | Work | waitline 1 thread | waitline default threads | SimPy | SimPy / waitline (1 thread) | SimPy / waitline (default) |
 |---|---|---|---|---|---|---|
-| M/M/1, utilization 0.9 | 400 reps | 0.318 s | 0.055 s | 8.66 s | 27x | 156x |
-| clinic.sim | 300 reps | 0.053 s | 0.006 s | 2.02 s | 38x | 317x |
+| M/M/1, utilization 0.9 | 400 reps | 0.299 s | 0.028 s | 8.48 s | 28x | 304x |
+| clinic.sim | 300 reps | 0.052 s | 0.006 s | 2.02 s | 39x | 320x |
 
 | Case | Arrivals simulated | waitline arrivals/s (1 thread) | SimPy arrivals/s | waitline events/s (1 thread) | SimPy steps/s |
 |---|---|---|---|---|---|
-| M/M/1, utilization 0.9 | 1.8e+06 | 5.66e+06 | 2.08e+05 | 1.64e+07 | 1.25e+06 |
-| clinic.sim | 8.15e+04 | 1.54e+06 | 4.04e+04 | 9.32e+06 | 4.42e+05 |
+| M/M/1, utilization 0.9 | 1.8e+06 | 6.01e+06 | 2.12e+05 | 1.74e+07 | 1.27e+06 |
+| clinic.sim | 8.18e+04 | 1.58e+06 | 4.04e+04 | 9.5e+06 | 4.4e+05 |
+
+### Long run: start-up noise removed
+
+One M/M/1 replication of 8,000,000 time units (`validation/bench/mm1_long.sim`, `validation/bench/mm1.py 1 8000000`), waitline on one thread, SimPy in one process, wall time of a single run including start-up (which is now under 0.01% of either figure).
+
+| Tool | Wall time | Customers | Events | Events/s | Customers/s |
+|---|---|---|---|---|---|
+| waitline (1 thread) | 1.33 s | 7.2e+06 | 2.09e+07 | 1.57e+07 | 5.43e+06 |
+| SimPy | 34.28 s | 7.2e+06 (same model; SimPy draws its own stream) | 4.32e+07 (`Environment.step` calls) | 1.26e+06 | 2.1e+05 |
+
+Wall-time ratio SimPy / waitline: 26x. Events are different units in the two tools (SimPy also schedules process start-up, request and process-end events), so compare the wall time and customers/s, not events/s across tools.
 
 Arrivals are entities created (for the clinic, only those in the measured window after the 24 h warm-up, so it understates the work on both sides equally). waitline's `events` counter and SimPy's `Environment.step` count are different units (SimPy also schedules process start-up, request and process-end events), so events/s is not comparable across the two; the wall-time ratio is.
 
@@ -22,9 +33,9 @@ Arrivals are entities created (for the clinic, only those in the measured window
 
 | Measure | waitline | SimPy |
 |---|---|---|
-| Installed size | binary 845,392 bytes (0.85 MB) | venv with only simpy 203,353 bytes + Python installation 110,237,680 bytes = 110,441,033 bytes (110 MB) |
-| Cold start, median of 20 | `waitline run examples/coffee.sim --reps 1`: 0.9 ms | `import simpy`: 40.9 ms; import + one replication of coffee: 42.6 ms (bare interpreter 10.7 ms) |
-| Peak memory, M/M/1 400 reps x 5000 | `--threads 1`: 3.6 MB; default threads: 6.3 MB | 30.9 MB |
+| Installed size | binary 1,095,264 bytes (1.10 MB) | venv with only simpy 203,353 bytes + Python installation 110,237,680 bytes = 110,441,033 bytes (110 MB) |
+| Cold start, median of 20 | `waitline run examples/coffee.sim --reps 1`: 0.8 ms | `import simpy`: 39.3 ms; import + one replication of coffee: 42.7 ms (bare interpreter 10.5 ms) |
+| Peak memory, M/M/1 400 reps x 5000 | `--threads 1`: 3.8 MB; default threads: 6.7 MB | 30.9 MB |
 
 For reference, the venv with simpy, numpy and scipy that the validation twins use is 178,652,149 bytes on top of the same interpreter. Interpreter used: `~/.local/share/uv/python/cpython-3.13.14-linux-x86_64-gnu` (uv-managed CPython 3.13 with its standard library).
 
@@ -54,7 +65,7 @@ du -sb target/release/waitline validation/bench_env/.venv ~/.local/share/uv/pyth
 
 - M/M/1: the SimPy side is the idiomatic minimal program (`simpy.Resource`, stdlib `random`, no statistics beyond a wait total), which is the fastest reasonable SimPy. waitline computes its full report (percentiles, confidence intervals, time-averages) for the same run, so the comparison favours SimPy slightly.
 - clinic.sim: the SimPy side is the validation twin (`validation/simpy/clinic.py`): a custom resource with priority queue, schedule and integrals, numpy random draws, and the same statistics as waitline. A hand-tuned SimPy clinic could be faster; this one is the one that was shown to agree with waitline.
-- Nothing measured here favours SimPy on speed, size, start-up or memory. The like-for-like speed figure is the single-thread ratio; the default-thread ratio also uses all cores, and the shorter runs (clinic at default threads is a few milliseconds) are close to process start-up noise. Per-entity cost on the clinic is higher in SimPy partly because the twin does a full statistics pass; the M/M/1 case is the fairer pair (SimPy side does almost no bookkeeping).
+- Nothing measured here favours SimPy on speed, size, start-up or memory. The like-for-like speed figure is the single-thread ratio; the default-thread ratio uses all 20 cores of this machine while SimPy is a single process on one core, so it is not like-for-like, and the shorter runs (clinic at default threads is a few milliseconds) are close to process start-up noise (the long-run table above removes that). Per-entity cost on the clinic is higher in SimPy partly because the twin does a full statistics pass; the M/M/1 case is the fairer pair (SimPy side does almost no bookkeeping).
 - SimPy is a general Python library: the comparison says nothing about what waitline cannot express (arbitrary Python logic, custom resources, interactive processes), only about the models it can.
 - Peak memory is for the M/M/1 case only (maximum resident set size from `/usr/bin/time -v`).
 - Model source size for M/M/1: `mm1.sim` is 7 lines, `mm1.py` is 41 lines.

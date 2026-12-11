@@ -36,58 +36,29 @@ The deterministic variants are tuned to overload so that balking, reneging, head
 
 ## Result
 
+Run with the final engine (the attribute reset is in, the random streams are seeded the new way). Waitline `--seed 20260101`, SimPy `SeedSequence(777)`.
 
 | Model | Deterministic variant (1e-9) | Worst relative difference | Metrics | Statistical: reps | Max abs t |
 |---|---|---|---|---|---|
 | tiny schedule case | agree | 0.0e+00 | 26 | - | - |
-| clinic | agree | 6.5e-16 | 81 det / 44 stat | 1000 | 2.00 |
-| callcenter | agree | 2.6e-15 | 62 det / 35 stat | 1000 | 2.46 |
-| jobshop | agree | 1.0e-14 | 103 det / 55 stat | 1000 | 2.07 |
-| warehouse | agree | 6.5e-16 | 88 det / 45 stat | 1000 | 3.41 |
+| clinic | agree | 6.5e-16 | 81 det / 44 stat | 1000 | 2.36 |
+| callcenter | agree | 2.6e-15 | 62 det / 35 stat | 1000 | 3.12 |
+| jobshop | agree | 1.0e-14 | 104 det / 56 stat | 1000 | 2.40 |
+| warehouse | agree | 6.5e-16 | 89 det / 46 stat | 1000 | 2.41 |
 
 All four models and the tiny case agree: no metric differs by more than 1e-9 in the deterministic variants, and no statistical |t| reaches 3.5.
-The largest, 3.41 in `warehouse`, is a cluster of correlated picker-related metrics (`picker.wait.p90`, `pick_done.mean`, ...); two further
-runs of the same comparison with fresh seeds and 2500 replications each gave |t| <= 1.5 for those metrics (so noise, not an effect).
+One metric landed above 3 on the first run: `callcenter` `agent.utilization`, t = 3.12 (a cluster with `call.left` and `call.arrived`, which sit at 2.2 to 2.3). Following the rule, the model was rerun
+twice with different seeds and more replications: 4000 per side (waitline seed 424242, SimPy 31337) gave max |t| 3.11 on `callback.arrived` and 3.00 on `callback.left`, a different metric
+(`agent.utilization` was not in the top three); 8000 per side (seeds 99001 / 99002) gave max |t| 2.15 (`speed_of_answer.p90`), with `callback.arrived` at 0.23 (115.34 vs 115.30). The top metric moves around from
+seed to seed and shrinks to ordinary noise with more replications, as 35 correlated tests at |t| ~ 3 once in a while predicts; the table below is the 1000-replication run as recorded. The deterministic
+variants are exact, so a systematic difference would not have vanished at 8000.
 
 Deterministic-variant coverage, from the waitline output of each variant: clinic has 2 balked, 54 left without being seen and critical patients
 blocking the doctor queue; callcenter has 85 busy signals, 108 abandoned and 17 gave up on the specialist; jobshop has rework (2 passes) and
 breakdowns at priority -2 against rush jobs at -1; warehouse has bulky orders waiting for two doors.
 
-## Findings
 
-
-### Finding 1: attributes are not reset for a new entity (real bug)
-
-`docs/reference.md`: "`set NAME = EXPR` sets a numeric attribute on this entity. Attributes start at 0."
-In waitline a new entity inherits the attribute values of an earlier entity that has left. Smallest model
-(`validation/findings/attribute_reuse.sim`):
-
-```
-unit min
-arrive a every 10 limit 4 {
-  record x_at_start = x
-  set x = x + 1
-  delay 1
-}
-run until done reps 1
-```
-
-`waitline trace` shows `x_at_start` = 0, 1, 2, 3 for the four entities; the documented result is 0, 0, 0, 0 (mean 0, max 0). waitline reports
-mean 1.5, max 3. With entities that overlap in time (`every 1`, `delay 100`) the values are 0, as documented, so the
-slot of an entity that has left is being reused without being cleared. Effect on a real model: in the job shop, `reworks`
-(read before it is ever set) stays at 2 after the first two reworks of a replication, so almost no job is reworked afterwards.
-`validation/findings/jobshop_no_init.sim` is `examples/jobshop.sim` without the line `set reworks = 0`: against the SimPy twin
-(documented semantics) `rework_after.count` is 22.9 vs 100.1 (t = -100) and lathe/mill `served` differ by 11% (t = -30).
-`examples/jobshop.sim` carries the explicit `set reworks = 0` as a workaround and says so in a comment; with it all metrics agree.
-The other three models always set an attribute before reading it, so they do not show the bug. Nothing was changed in `src/`.
-
-### Finding 2 (minor, docs): per-label `left` counts are omitted when only one exit is reachable
-
-`docs/semantics.md`: "`left`: entities that left, in total and per `leave` label." `src/engine/report.rs` only emits `S.left.LABEL` when more than one exit
-is reachable, so `leave shipped` as the only exit gives `job.left` but no `job.left.shipped` (smallest model: `validation/findings/label_one_exit.sim`).
-Totals are right; the docs are ambiguous or incomplete on this point. The twins follow the actual rule when joining keys.
-
-### Not findings, but notes from building the twins
+## Notes from building the twins
 
 - `run until done`: the docs say the finish time is "the time of the last event". The twin takes the last leave; they agree because the warehouse model has no
   timers (a `maxwait` timer or schedule change after the last departure would make this ambiguous, and the docs do not say whether a cancelled `maxwait` timer counts).
@@ -100,150 +71,151 @@ Totals are right; the docs are ambiguous or incomplete on this point. The twins 
 
 | Metric | waitline mean ± half-width | SimPy mean ± half-width | t |
 |---|---|---|---|
-| walkin.arrived | 246.9 ± 0.9717 | 247.5 ± 1.008 | -0.91 |
-| walkin.left | 247.1 ± 1.043 | 247.2 ± 1.039 | -0.21 |
-| walkin.left.balked | 0.102 ± 0.02689 | 0.087 ± 0.0263 | 0.78 |
-| walkin.left.admitted | 39.71 ± 0.3877 | 39.53 ± 0.403 | 0.61 |
-| walkin.left.discharged | 154.1 ± 1.215 | 154.4 ± 1.252 | -0.37 |
-| walkin.left.lwbs | 53.18 ± 1.154 | 53.2 ± 1.165 | -0.02 |
-| walkin.in_system_at_end | 4.802 ± 0.3284 | 5.118 ± 0.3223 | -1.35 |
-| walkin.wip | 5.388 ± 0.1113 | 5.394 ± 0.1176 | -0.08 |
-| walkin.time_in_system.count | 247.1 ± 1.043 | 247.2 ± 1.039 | -0.21 |
-| walkin.time_in_system.mean | 62.49 ± 1.232 | 62.22 ± 1.281 | 0.30 |
-| walkin.time_in_system.p90 | 137 ± 3.507 | 136.5 ± 3.873 | 0.20 |
-| ambulance.arrived | 24.08 ± 0.3131 | 23.71 ± 0.3102 | 1.63 |
-| ambulance.left | 24.12 ± 0.314 | 23.67 ± 0.3116 | 2.00 |
-| ambulance.left.admitted | 24.12 ± 0.314 | 23.67 ± 0.3116 | 2.00 |
+| walkin.arrived | 248.1 ± 0.9706 | 247.5 ± 1.008 | 0.73 |
+| walkin.left | 248.2 ± 1.022 | 247.2 ± 1.039 | 1.33 |
+| walkin.left.balked | 0.09 ± 0.02619 | 0.087 ± 0.0263 | 0.16 |
+| walkin.left.admitted | 39.63 ± 0.3852 | 39.53 ± 0.403 | 0.35 |
+| walkin.left.discharged | 155.6 ± 1.228 | 154.4 ± 1.252 | 1.32 |
+| walkin.left.lwbs | 52.91 ± 1.18 | 53.2 ± 1.165 | -0.34 |
+| walkin.in_system_at_end | 4.879 ± 0.3264 | 5.118 ± 0.3223 | -1.02 |
+| walkin.wip | 5.342 ± 0.1146 | 5.394 ± 0.1176 | -0.62 |
+| walkin.time_in_system.count | 248.2 ± 1.022 | 247.2 ± 1.039 | 1.33 |
+| walkin.time_in_system.mean | 61.62 ± 1.265 | 62.22 ± 1.281 | -0.66 |
+| walkin.time_in_system.p90 | 135.1 ± 3.779 | 136.5 ± 3.873 | -0.51 |
+| ambulance.arrived | 24.12 ± 0.3064 | 23.71 ± 0.3102 | 1.85 |
+| ambulance.left | 24.16 ± 0.3033 | 23.67 ± 0.3116 | 2.23 |
+| ambulance.left.admitted | 24.16 ± 0.3033 | 23.67 ± 0.3116 | 2.23 |
 | ambulance.left.discharged | 0 ± 0 | 0 ± 0 | 0.00 |
 | ambulance.left.lwbs | 0 ± 0 | 0 ± 0 | 0.00 |
-| ambulance.in_system_at_end | 0.573 ± 0.05227 | 0.62 ± 0.05193 | -1.25 |
-| ambulance.wip | 0.5452 ± 0.01218 | 0.5346 ± 0.01147 | 1.25 |
-| ambulance.time_in_system.count | 24.12 ± 0.314 | 23.67 ± 0.3116 | 2.00 |
-| ambulance.time_in_system.mean | 64.34 ± 0.9177 | 64.32 ± 0.8938 | 0.03 |
-| ambulance.time_in_system.p90 | 111.1 ± 2.321 | 110.8 ± 2.288 | 0.19 |
-| nurse.utilization | 0.4002 ± 0.001631 | 0.4009 ± 0.001676 | -0.63 |
-| nurse.queue_length.avg | 0.1954 ± 0.003648 | 0.1936 ± 0.003743 | 0.69 |
-| nurse.wait.count | 246.8 ± 0.9687 | 247.4 ± 1.003 | -0.92 |
-| nurse.wait.mean | 2.263 ± 0.03687 | 2.234 ± 0.03763 | 1.08 |
-| nurse.wait.p90 | 7.292 ± 0.1159 | 7.186 ± 0.1168 | 1.26 |
-| nurse.served | 246.8 ± 0.9687 | 247.4 ± 1.003 | -0.92 |
+| ambulance.in_system_at_end | 0.566 ± 0.05081 | 0.62 ± 0.05193 | -1.46 |
+| ambulance.wip | 0.5355 ± 0.0112 | 0.5346 ± 0.01147 | 0.12 |
+| ambulance.time_in_system.count | 24.16 ± 0.3033 | 23.67 ± 0.3116 | 2.23 |
+| ambulance.time_in_system.mean | 63.12 ± 0.8354 | 64.32 ± 0.8938 | -1.92 |
+| ambulance.time_in_system.p90 | 108.1 ± 2.103 | 110.8 ± 2.288 | -1.73 |
+| nurse.utilization | 0.4019 ± 0.00164 | 0.4009 ± 0.001676 | 0.79 |
+| nurse.queue_length.avg | 0.1969 ± 0.003543 | 0.1936 ± 0.003743 | 1.27 |
+| nurse.wait.count | 247.9 ± 0.9689 | 247.4 ± 1.003 | 0.72 |
+| nurse.wait.mean | 2.271 ± 0.03615 | 2.234 ± 0.03763 | 1.37 |
+| nurse.wait.p90 | 7.322 ± 0.1146 | 7.186 ± 0.1168 | 1.63 |
+| nurse.served | 247.9 ± 0.9689 | 247.4 ± 1.003 | 0.72 |
 | nurse.reneged | 0 ± 0 | 0 ± 0 | 0.00 |
-| doctor.utilization | 0.7777 ± 0.003072 | 0.7743 ± 0.003112 | 1.54 |
-| doctor.queue_length.avg | 3.601 ± 0.1169 | 3.602 ± 0.1222 | -0.01 |
-| doctor.wait.count | 217.9 ± 0.9982 | 217.6 ± 1.026 | 0.41 |
-| doctor.wait.mean | 34.93 ± 1.347 | 34.71 ± 1.448 | 0.21 |
-| doctor.wait.p90 | 103.4 ± 4.592 | 101.6 ± 4.663 | 0.54 |
-| doctor.served | 217.9 ± 0.9982 | 217.6 ± 1.026 | 0.41 |
-| doctor.reneged | 53.18 ± 1.154 | 53.2 ± 1.165 | -0.02 |
-| wait_critical.count | 48.99 ± 0.433 | 48.5 ± 0.448 | 1.55 |
-| wait_critical.mean | 31.3 ± 0.7514 | 31.57 ± 0.7564 | -0.50 |
-| wait_critical.p90 | 75.94 ± 2.163 | 76.59 ± 2.2 | -0.41 |
-| wait_urgent.count | 74.13 ± 0.6009 | 74.03 ± 0.6066 | 0.22 |
-| wait_urgent.mean | 61.7 ± 2.858 | 61.32 ± 2.999 | 0.18 |
-| wait_urgent.p90 | 186.8 ± 9.647 | 184.1 ± 9.712 | 0.38 |
-| wait_minor.count | 94.78 ± 1.173 | 95.07 ± 1.219 | -0.34 |
-| wait_minor.mean | 27.56 ± 0.5214 | 26.96 ± 0.4966 | 1.64 |
-| wait_minor.p90 | 69.83 ± 1.609 | 68.61 ± 1.535 | 1.07 |
+| doctor.utilization | 0.7773 ± 0.003042 | 0.7743 ± 0.003112 | 1.34 |
+| doctor.queue_length.avg | 3.54 ± 0.1189 | 3.602 ± 0.1222 | -0.71 |
+| doctor.wait.count | 219.3 ± 1.006 | 217.6 ± 1.026 | 2.36 |
+| doctor.wait.mean | 34.1 ± 1.408 | 34.71 ± 1.448 | -0.59 |
+| doctor.wait.p90 | 101 ± 4.936 | 101.6 ± 4.663 | -0.15 |
+| doctor.served | 219.3 ± 1.006 | 217.6 ± 1.026 | 2.36 |
+| doctor.reneged | 52.91 ± 1.18 | 53.2 ± 1.165 | -0.34 |
+| wait_critical.count | 48.89 ± 0.4344 | 48.5 ± 0.448 | 1.24 |
+| wait_critical.mean | 30.58 ± 0.7107 | 31.57 ± 0.7564 | -1.88 |
+| wait_critical.p90 | 73.6 ± 2.033 | 76.59 ± 2.2 | -1.95 |
+| wait_urgent.count | 74.45 ± 0.6238 | 74.03 ± 0.6066 | 0.94 |
+| wait_urgent.mean | 60.45 ± 2.967 | 61.32 ± 2.999 | -0.41 |
+| wait_urgent.p90 | 180.3 ± 9.702 | 184.1 ± 9.712 | -0.55 |
+| wait_minor.count | 95.98 ± 1.199 | 95.07 ± 1.219 | 1.05 |
+| wait_minor.mean | 27 ± 0.5043 | 26.96 ± 0.4966 | 0.11 |
+| wait_minor.p90 | 67.47 ± 1.473 | 68.61 ± 1.535 | -1.05 |
 
 ## callcenter: 1000 replications per side
 
 | Metric | waitline mean ± half-width | SimPy mean ± half-width | t |
 |---|---|---|---|
-| call.arrived | 2342 ± 2.898 | 2337 ± 2.96 | 2.13 |
-| call.left | 2342 ± 2.898 | 2337 ± 2.955 | 2.14 |
-| call.left.busy_signal | 0.383 ± 0.05136 | 0.449 ± 0.06157 | -1.62 |
-| call.left.resolved | 1989 ± 1.983 | 1987 ± 2.038 | 1.30 |
-| call.left.abandoned | 298.2 ± 1.68 | 295.7 ± 1.673 | 2.02 |
-| call.left.gave_up_on_specialist | 54.34 ± 0.8143 | 54.08 ± 0.7901 | 0.44 |
-| call.in_system_at_end | 1.927 ± 0.07897 | 1.862 ± 0.0805 | 1.13 |
-| call.wip | 5.311 ± 0.009141 | 5.295 ± 0.009191 | 2.46 |
-| call.time_in_system.count | 2342 ± 2.898 | 2337 ± 2.955 | 2.14 |
-| call.time_in_system.mean | 6.532 ± 0.008897 | 6.525 ± 0.008994 | 1.10 |
-| call.time_in_system.p90 | 13.98 ± 0.02977 | 13.96 ± 0.03048 | 0.71 |
-| callback.arrived | 114.6 ± 0.6685 | 115.5 ± 0.6638 | -1.85 |
-| callback.left | 114.6 ± 0.6658 | 115.5 ± 0.6634 | -1.85 |
-| callback.in_system_at_end | 0.333 ± 0.03695 | 0.324 ± 0.03892 | 0.33 |
-| callback.wip | 0.2604 ± 0.001897 | 0.2629 ± 0.002005 | -1.74 |
-| callback.time_in_system.count | 114.6 ± 0.6658 | 115.5 ± 0.6634 | -1.85 |
-| callback.time_in_system.mean | 6.541 ± 0.02597 | 6.549 ± 0.02866 | -0.38 |
-| callback.time_in_system.p90 | 10.42 ± 0.0805 | 10.42 ± 0.08365 | 0.01 |
-| agent.utilization | 0.762 ± 0.0007588 | 0.7609 ± 0.0007606 | 2.06 |
-| agent.queue_length.avg | 0.3883 ± 0.002527 | 0.387 ± 0.002584 | 0.73 |
-| agent.wait.count | 2158 ± 2.032 | 2156 ± 2.045 | 0.90 |
-| agent.wait.mean | 0.3904 ± 0.00259 | 0.3896 ± 0.002714 | 0.40 |
-| agent.wait.p90 | 1.307 ± 0.006949 | 1.304 ± 0.007091 | 0.53 |
-| agent.served | 2158 ± 2.032 | 2156 ± 2.045 | 0.90 |
-| agent.reneged | 298.2 ± 1.68 | 295.7 ± 1.673 | 2.02 |
-| specialist.utilization | 0.4921 ± 0.001586 | 0.4902 ± 0.001609 | 1.61 |
-| specialist.queue_length.avg | 0.4522 ± 0.004526 | 0.449 ± 0.004369 | 1.00 |
-| specialist.wait.count | 354.7 ± 1.067 | 353.6 ± 1.01 | 1.53 |
-| specialist.wait.mean | 2.138 ± 0.01814 | 2.125 ± 0.01771 | 0.97 |
-| specialist.wait.p90 | 7.411 ± 0.03704 | 7.409 ± 0.03482 | 0.07 |
-| specialist.served | 354.7 ± 1.067 | 353.6 ± 1.01 | 1.53 |
-| specialist.reneged | 54.34 ± 0.8143 | 54.08 ± 0.7901 | 0.44 |
-| speed_of_answer.count | 2043 ± 1.964 | 2041 ± 2.028 | 1.53 |
-| speed_of_answer.mean | 0.3257 ± 0.001831 | 0.3234 ± 0.001856 | 1.74 |
-| speed_of_answer.p90 | 1.207 ± 0.006397 | 1.204 ± 0.006427 | 0.69 |
+| call.arrived | 2342 ± 2.883 | 2337 ± 2.96 | 2.22 |
+| call.left | 2342 ± 2.887 | 2337 ± 2.955 | 2.25 |
+| call.left.busy_signal | 0.432 ± 0.05947 | 0.449 ± 0.06157 | -0.39 |
+| call.left.resolved | 1990 ± 1.955 | 1987 ± 2.038 | 1.93 |
+| call.left.abandoned | 297.7 ± 1.631 | 295.7 ± 1.673 | 1.64 |
+| call.left.gave_up_on_specialist | 54.1 ± 0.7943 | 54.08 ± 0.7901 | 0.04 |
+| call.in_system_at_end | 1.88 ± 0.07813 | 1.862 ± 0.0805 | 0.31 |
+| call.wip | 5.307 ± 0.008875 | 5.295 ± 0.009191 | 1.88 |
+| call.time_in_system.count | 2342 ± 2.887 | 2337 ± 2.955 | 2.25 |
+| call.time_in_system.mean | 6.527 ± 0.008663 | 6.525 ± 0.008994 | 0.28 |
+| call.time_in_system.p90 | 13.96 ± 0.02906 | 13.96 ± 0.03048 | -0.19 |
+| callback.arrived | 115 ± 0.6805 | 115.5 ± 0.6638 | -0.91 |
+| callback.left | 115 ± 0.6802 | 115.5 ± 0.6634 | -0.89 |
+| callback.in_system_at_end | 0.349 ± 0.03658 | 0.324 ± 0.03892 | 0.92 |
+| callback.wip | 0.2604 ± 0.001886 | 0.2629 ± 0.002005 | -1.72 |
+| callback.time_in_system.count | 115 ± 0.6802 | 115.5 ± 0.6634 | -0.89 |
+| callback.time_in_system.mean | 6.52 ± 0.02479 | 6.549 ± 0.02866 | -1.49 |
+| callback.time_in_system.p90 | 10.3 ± 0.07766 | 10.42 ± 0.08365 | -1.96 |
+| agent.utilization | 0.7626 ± 0.0007727 | 0.7609 ± 0.0007606 | 3.12 |
+| agent.queue_length.avg | 0.3874 ± 0.002461 | 0.387 ± 0.002584 | 0.22 |
+| agent.wait.count | 2159 ± 2.002 | 2156 ± 2.045 | 1.64 |
+| agent.wait.mean | 0.3894 ± 0.002531 | 0.3896 ± 0.002714 | -0.14 |
+| agent.wait.p90 | 1.312 ± 0.006969 | 1.304 ± 0.007091 | 1.62 |
+| agent.served | 2159 ± 2.002 | 2156 ± 2.045 | 1.64 |
+| agent.reneged | 297.7 ± 1.631 | 295.7 ± 1.673 | 1.64 |
+| specialist.utilization | 0.4907 ± 0.001569 | 0.4902 ± 0.001609 | 0.40 |
+| specialist.queue_length.avg | 0.4491 ± 0.004343 | 0.449 ± 0.004369 | 0.02 |
+| specialist.wait.count | 354.1 ± 1.002 | 353.6 ± 1.01 | 0.71 |
+| specialist.wait.mean | 2.124 ± 0.01729 | 2.125 ± 0.01771 | -0.15 |
+| specialist.wait.p90 | 7.394 ± 0.0354 | 7.409 ± 0.03482 | -0.60 |
+| specialist.served | 354.1 ± 1.002 | 353.6 ± 1.01 | 0.71 |
+| specialist.reneged | 54.1 ± 0.7943 | 54.08 ± 0.7901 | 0.04 |
+| speed_of_answer.count | 2044 ± 1.933 | 2041 ± 2.028 | 1.96 |
+| speed_of_answer.mean | 0.3258 ± 0.001855 | 0.3234 ± 0.001856 | 1.80 |
+| speed_of_answer.p90 | 1.211 ± 0.006387 | 1.204 ± 0.006427 | 1.54 |
 
 ## jobshop: 1000 replications per side
 
 | Metric | waitline mean ± half-width | SimPy mean ± half-width | t |
 |---|---|---|---|
-| job.arrived | 589.1 ± 1.477 | 588.5 ± 1.523 | 0.50 |
-| job.left | 588.2 ± 1.504 | 588.3 ± 1.532 | -0.04 |
-| job.in_system_at_end | 6.494 ± 0.3662 | 6.293 ± 0.3609 | 0.77 |
-| job.wip | 6.381 ± 0.1238 | 6.512 ± 0.1496 | -1.33 |
-| job.time_in_system.count | 588.2 ± 1.504 | 588.3 ± 1.532 | -0.04 |
-| job.time_in_system.mean | 139.4 ± 2.508 | 142.4 ± 3.029 | -1.47 |
-| job.time_in_system.p90 | 303.6 ± 6.853 | 309.4 ± 7.592 | -1.12 |
-| lathe_breakdown.arrived | 21.52 ± 0.2903 | 21.58 ± 0.2869 | -0.27 |
-| lathe_breakdown.left | 21.52 ± 0.2897 | 21.59 ± 0.2857 | -0.34 |
-| lathe_breakdown.in_system_at_end | 0.087 ± 0.01857 | 0.063 ± 0.01508 | 1.97 |
-| lathe_breakdown.wip | 0.0775 ± 0.001432 | 0.07736 ± 0.001457 | 0.14 |
-| lathe_breakdown.time_in_system.count | 21.52 ± 0.2897 | 21.59 ± 0.2857 | -0.34 |
-| lathe_breakdown.time_in_system.mean | 46.65 ± 0.6073 | 46.45 ± 0.6321 | 0.45 |
-| lathe_breakdown.time_in_system.p90 | 98.75 ± 1.564 | 97.83 ± 1.625 | 0.80 |
-| mill_breakdown.arrived | 27.11 ± 0.3326 | 27.04 ± 0.3329 | 0.31 |
-| mill_breakdown.left | 27.11 ± 0.3343 | 27.04 ± 0.3308 | 0.29 |
-| mill_breakdown.in_system_at_end | 0.12 ± 0.02235 | 0.128 ± 0.02336 | -0.49 |
-| mill_breakdown.wip | 0.1175 ± 0.002081 | 0.117 ± 0.00211 | 0.27 |
-| mill_breakdown.time_in_system.count | 27.11 ± 0.3343 | 27.04 ± 0.3308 | 0.29 |
-| mill_breakdown.time_in_system.mean | 55.93 ± 0.6747 | 55.92 ± 0.6741 | 0.01 |
-| mill_breakdown.time_in_system.p90 | 111.8 ± 1.748 | 111.9 ± 1.825 | -0.09 |
-| drill_breakdown.arrived | 17.88 ± 0.2709 | 17.91 ± 0.2571 | -0.12 |
-| drill_breakdown.left | 17.86 ± 0.2702 | 17.92 ± 0.2577 | -0.27 |
-| drill_breakdown.in_system_at_end | 0.051 ± 0.01394 | 0.04 ± 0.01248 | 1.15 |
-| drill_breakdown.wip | 0.04704 ± 0.0009894 | 0.04758 ± 0.001001 | -0.76 |
-| drill_breakdown.time_in_system.count | 17.86 ± 0.2702 | 17.92 ± 0.2577 | -0.27 |
-| drill_breakdown.time_in_system.mean | 34.13 ± 0.5196 | 34.41 ± 0.5313 | -0.76 |
-| drill_breakdown.time_in_system.p90 | 70.35 ± 1.356 | 71.34 ± 1.378 | -1.00 |
-| lathe.utilization | 0.4258 ± 0.001317 | 0.4259 ± 0.001294 | -0.10 |
-| lathe.queue_length.avg | 0.143 ± 0.003104 | 0.1407 ± 0.002952 | 1.08 |
-| lathe.wait.count | 711 ± 1.855 | 711 ± 1.911 | -0.05 |
-| lathe.wait.mean | 2.595 ± 0.05372 | 2.557 ± 0.05176 | 1.00 |
-| lathe.wait.p90 | 8.814 ± 0.1275 | 8.753 ± 0.1224 | 0.68 |
-| lathe.served | 711 ± 1.855 | 711 ± 1.911 | -0.05 |
+| job.arrived | 589.7 ± 1.49 | 588.5 ± 1.523 | 1.07 |
+| job.left | 589 ± 1.495 | 588.3 ± 1.532 | 0.62 |
+| job.left.shipped | 589 ± 1.495 | 588.3 ± 1.532 | 0.62 |
+| job.in_system_at_end | 6.485 ± 0.3842 | 6.293 ± 0.3609 | 0.71 |
+| job.wip | 6.445 ± 0.1329 | 6.512 ± 0.1496 | -0.66 |
+| job.time_in_system.count | 589 ± 1.495 | 588.3 ± 1.532 | 0.62 |
+| job.time_in_system.mean | 140.6 ± 2.723 | 142.4 ± 3.029 | -0.83 |
+| job.time_in_system.p90 | 303.6 ± 6.968 | 309.4 ± 7.592 | -1.11 |
+| lathe_breakdown.arrived | 21.46 ± 0.2878 | 21.58 ± 0.2869 | -0.57 |
+| lathe_breakdown.left | 21.47 ± 0.2882 | 21.59 ± 0.2857 | -0.59 |
+| lathe_breakdown.in_system_at_end | 0.065 ± 0.01604 | 0.063 ± 0.01508 | 0.18 |
+| lathe_breakdown.wip | 0.07773 ± 0.001456 | 0.07736 ± 0.001457 | 0.36 |
+| lathe_breakdown.time_in_system.count | 21.47 ± 0.2882 | 21.59 ± 0.2857 | -0.59 |
+| lathe_breakdown.time_in_system.mean | 46.91 ± 0.6108 | 46.45 ± 0.6321 | 1.01 |
+| lathe_breakdown.time_in_system.p90 | 99.19 ± 1.559 | 97.83 ± 1.625 | 1.19 |
+| mill_breakdown.arrived | 26.87 ± 0.3267 | 27.04 ± 0.3329 | -0.73 |
+| mill_breakdown.left | 26.85 ± 0.326 | 27.04 ± 0.3308 | -0.83 |
+| mill_breakdown.in_system_at_end | 0.113 ± 0.02241 | 0.128 ± 0.02336 | -0.91 |
+| mill_breakdown.wip | 0.1155 ± 0.002088 | 0.117 ± 0.00211 | -0.99 |
+| mill_breakdown.time_in_system.count | 26.85 ± 0.326 | 27.04 ± 0.3308 | -0.83 |
+| mill_breakdown.time_in_system.mean | 55.55 ± 0.6978 | 55.92 ± 0.6741 | -0.75 |
+| mill_breakdown.time_in_system.p90 | 111.6 ± 1.795 | 111.9 ± 1.825 | -0.23 |
+| drill_breakdown.arrived | 18.01 ± 0.2653 | 17.91 ± 0.2571 | 0.55 |
+| drill_breakdown.left | 18.02 ± 0.2656 | 17.92 ± 0.2577 | 0.54 |
+| drill_breakdown.in_system_at_end | 0.048 ± 0.01384 | 0.04 ± 0.01248 | 0.84 |
+| drill_breakdown.wip | 0.04694 ± 0.001012 | 0.04758 ± 0.001001 | -0.89 |
+| drill_breakdown.time_in_system.count | 18.02 ± 0.2656 | 17.92 ± 0.2577 | 0.54 |
+| drill_breakdown.time_in_system.mean | 33.63 ± 0.5112 | 34.41 ± 0.5313 | -2.08 |
+| drill_breakdown.time_in_system.p90 | 69.03 ± 1.285 | 71.34 ± 1.378 | -2.40 |
+| lathe.utilization | 0.4271 ± 0.001294 | 0.4259 ± 0.001294 | 1.32 |
+| lathe.queue_length.avg | 0.1445 ± 0.002907 | 0.1407 ± 0.002952 | 1.79 |
+| lathe.wait.count | 712.6 ± 1.883 | 711 ± 1.911 | 1.15 |
+| lathe.wait.mean | 2.617 ± 0.04983 | 2.557 ± 0.05176 | 1.62 |
+| lathe.wait.p90 | 8.922 ± 0.1237 | 8.753 ± 0.1224 | 1.91 |
+| lathe.served | 712.6 ± 1.883 | 711 ± 1.911 | 1.15 |
 | lathe.reneged | 0 ± 0 | 0 ± 0 | 0.00 |
-| mill.utilization | 0.8172 ± 0.002968 | 0.8187 ± 0.003111 | -0.66 |
-| mill.queue_length.avg | 4.091 ± 0.1199 | 4.224 ± 0.1453 | -1.40 |
-| mill.wait.count | 716.1 ± 1.874 | 716.4 ± 1.943 | -0.22 |
-| mill.wait.mean | 73.19 ± 2.034 | 75.53 ± 2.431 | -1.45 |
-| mill.wait.p90 | 213.3 ± 6.197 | 218.5 ± 6.922 | -1.11 |
-| mill.served | 716.1 ± 1.874 | 716.4 ± 1.943 | -0.22 |
+| mill.utilization | 0.8178 ± 0.003071 | 0.8187 ± 0.003111 | -0.37 |
+| mill.queue_length.avg | 4.147 ± 0.1288 | 4.224 ± 0.1453 | -0.79 |
+| mill.wait.count | 717.6 ± 1.89 | 716.4 ± 1.943 | 0.88 |
+| mill.wait.mean | 74.01 ± 2.19 | 75.53 ± 2.431 | -0.91 |
+| mill.wait.p90 | 213.8 ± 6.305 | 218.5 ± 6.922 | -0.98 |
+| mill.served | 717.6 ± 1.89 | 716.4 ± 1.943 | 0.88 |
 | mill.reneged | 0 ± 0 | 0 ± 0 | 0.00 |
-| drill.utilization | 0.3614 ± 0.001577 | 0.3603 ± 0.00163 | 0.95 |
-| drill.queue_length.avg | 0.1993 ± 0.004114 | 0.1984 ± 0.003898 | 0.30 |
-| drill.wait.count | 363.1 ± 1.275 | 361.8 ± 1.327 | 1.42 |
-| drill.wait.mean | 7.076 ± 0.1376 | 7.069 ± 0.1284 | 0.08 |
-| drill.wait.p90 | 20.33 ± 0.3625 | 20.54 ± 0.3778 | -0.79 |
-| drill.served | 363.1 ± 1.275 | 361.8 ± 1.327 | 1.42 |
+| drill.utilization | 0.3618 ± 0.001696 | 0.3603 ± 0.00163 | 1.25 |
+| drill.queue_length.avg | 0.1997 ± 0.003958 | 0.1984 ± 0.003898 | 0.45 |
+| drill.wait.count | 364.1 ± 1.426 | 361.8 ± 1.327 | 2.35 |
+| drill.wait.mean | 7.068 ± 0.1281 | 7.069 ± 0.1284 | -0.01 |
+| drill.wait.p90 | 20.56 ± 0.3562 | 20.54 ± 0.3778 | 0.09 |
+| drill.served | 364.1 ± 1.426 | 361.8 ± 1.327 | 2.35 |
 | drill.reneged | 0 ± 0 | 0 ± 0 | 0.00 |
-| rework_after.count | 100.7 ± 0.6947 | 101 ± 0.7031 | -0.64 |
-| rework_after.mean | 133.7 ± 2.569 | 136.9 ± 2.968 | -1.60 |
-| rework_after.p90 | 285.2 ± 6.808 | 296 ± 7.568 | -2.07 |
-| shop_time.count | 588.2 ± 1.504 | 588.3 ± 1.532 | -0.04 |
-| shop_time.mean | 139.4 ± 2.508 | 142.4 ± 3.029 | -1.47 |
-| shop_time.p90 | 303.6 ± 6.853 | 309.4 ± 7.592 | -1.12 |
+| rework_after.count | 101.8 ± 0.7134 | 101 ± 0.7031 | 1.46 |
+| rework_after.mean | 135.1 ± 2.721 | 136.9 ± 2.968 | -0.88 |
+| rework_after.p90 | 289.5 ± 7.032 | 296 ± 7.568 | -1.22 |
+| shop_time.count | 589 ± 1.495 | 588.3 ± 1.532 | 0.62 |
+| shop_time.mean | 140.6 ± 2.723 | 142.4 ± 3.029 | -0.83 |
+| shop_time.p90 | 303.6 ± 6.968 | 309.4 ± 7.592 | -1.11 |
 
 ## warehouse: 1000 replications per side
 
@@ -251,75 +223,76 @@ Totals are right; the docs are ambiguous or incomplete on this point. The twins 
 |---|---|---|---|
 | order.arrived | 300 ± 0 | 300 ± 0 | 0.00 |
 | order.left | 300 ± 0 | 300 ± 0 | 0.00 |
+| order.left.shipped | 300 ± 0 | 300 ± 0 | 0.00 |
 | order.in_system_at_end | 0 ± 0 | 0 ± 0 | 0.00 |
-| order.wip | 156 ± 0.3164 | 155.8 ± 0.3129 | 1.00 |
+| order.wip | 156 ± 0.3116 | 155.8 ± 0.3129 | 1.24 |
 | order.time_in_system.count | 300 ± 0 | 300 ± 0 | 0.00 |
-| order.time_in_system.mean | 207.7 ± 0.6806 | 207.4 ± 0.6952 | 0.63 |
-| order.time_in_system.p90 | 361 ± 1.195 | 360.3 ± 1.209 | 0.81 |
+| order.time_in_system.mean | 207.5 ± 0.723 | 207.4 ± 0.6952 | 0.29 |
+| order.time_in_system.p90 | 359.9 ± 1.212 | 360.3 ± 1.209 | -0.42 |
 | rush.arrived | 10 ± 0 | 10 ± 0 | 0.00 |
 | rush.left | 10 ± 0 | 10 ± 0 | 0.00 |
 | rush.in_system_at_end | 0 ± 0 | 0 ± 0 | 0.00 |
-| rush.wip | 0.2713 ± 0.002311 | 0.2712 ± 0.002257 | 0.08 |
+| rush.wip | 0.2704 ± 0.002244 | 0.2712 ± 0.002257 | -0.46 |
 | rush.time_in_system.count | 10 ± 0 | 10 ± 0 | 0.00 |
-| rush.time_in_system.mean | 10.82 ± 0.08716 | 10.81 ± 0.08586 | 0.07 |
-| rush.time_in_system.p90 | 15.5 ± 0.1867 | 15.5 ± 0.1872 | 0.03 |
-| picker.utilization | 0.6302 ± 0.002596 | 0.6256 ± 0.002613 | 2.43 |
-| picker.queue_length.avg | 104.5 ± 0.394 | 103.7 ± 0.3997 | 2.69 |
+| rush.time_in_system.mean | 10.77 ± 0.0843 | 10.81 ± 0.08586 | -0.72 |
+| rush.time_in_system.p90 | 15.46 ± 0.183 | 15.5 ± 0.1872 | -0.31 |
+| picker.utilization | 0.6278 ± 0.002628 | 0.6256 ± 0.002613 | 1.15 |
+| picker.queue_length.avg | 104.1 ± 0.4081 | 103.7 ± 0.3997 | 1.38 |
 | picker.wait.count | 310 ± 0 | 310 ± 0 | 0.00 |
-| picker.wait.mean | 134.4 ± 0.4168 | 133.4 ± 0.4357 | 3.25 |
-| picker.wait.p90 | 234.4 ± 0.6883 | 232.7 ± 0.7078 | 3.41 |
+| picker.wait.mean | 133.8 ± 0.4478 | 133.4 ± 0.4357 | 1.13 |
+| picker.wait.p90 | 233.2 ± 0.7157 | 232.7 ± 0.7078 | 1.02 |
 | picker.served | 310 ± 0 | 310 ± 0 | 0.00 |
 | picker.reneged | 0 ± 0 | 0 ± 0 | 0.00 |
-| packer.utilization | 0.8956 ± 0.002798 | 0.8931 ± 0.00282 | 1.24 |
-| packer.queue_length.avg | 30.26 ± 0.1618 | 30.49 ± 0.1709 | -1.93 |
+| packer.utilization | 0.8946 ± 0.002797 | 0.8931 ± 0.00282 | 0.77 |
+| packer.queue_length.avg | 30.28 ± 0.166 | 30.49 ± 0.1709 | -1.77 |
 | packer.wait.count | 310 ± 0 | 310 ± 0 | 0.00 |
-| packer.wait.mean | 38.92 ± 0.1752 | 39.2 ± 0.1826 | -2.21 |
-| packer.wait.p90 | 85.58 ± 0.3289 | 86.07 ± 0.3362 | -2.04 |
+| packer.wait.mean | 38.89 ± 0.1811 | 39.2 ± 0.1826 | -2.41 |
+| packer.wait.p90 | 85.65 ± 0.3332 | 86.07 ± 0.3362 | -1.73 |
 | packer.served | 310 ± 0 | 310 ± 0 | 0.00 |
 | packer.reneged | 0 ± 0 | 0 ± 0 | 0.00 |
-| dock.utilization | 0.9117 ± 0.001898 | 0.9118 ± 0.002017 | -0.11 |
-| dock.queue_length.avg | 12.87 ± 0.4226 | 13.21 ± 0.4425 | -1.10 |
+| dock.utilization | 0.9115 ± 0.002039 | 0.9118 ± 0.002017 | -0.27 |
+| dock.queue_length.avg | 13.29 ± 0.4599 | 13.21 ± 0.4425 | 0.23 |
 | dock.wait.count | 310 ± 0 | 310 ± 0 | 0.00 |
-| dock.wait.mean | 16.87 ± 0.5927 | 17.32 ± 0.6211 | -1.04 |
-| dock.wait.p90 | 32.64 ± 1.004 | 33.2 ± 1.047 | -0.75 |
+| dock.wait.mean | 17.41 ± 0.6419 | 17.32 ± 0.6211 | 0.20 |
+| dock.wait.p90 | 32.84 ± 1.038 | 33.2 ± 1.047 | -0.48 |
 | dock.served | 310 ± 0 | 310 ± 0 | 0.00 |
 | dock.reneged | 0 ± 0 | 0 ± 0 | 0.00 |
 | pick_done.count | 300 ± 0 | 300 ± 0 | 0.00 |
-| pick_done.mean | 143.4 ± 0.4424 | 142.3 ± 0.462 | 3.27 |
-| pick_done.p90 | 239.7 ± 0.696 | 238 ± 0.7123 | 3.37 |
+| pick_done.mean | 142.7 ± 0.4751 | 142.3 ± 0.462 | 1.14 |
+| pick_done.p90 | 238.5 ± 0.7249 | 238 ± 0.7123 | 1.04 |
 | pack_done.count | 300 ± 0 | 300 ± 0 | 0.00 |
-| pack_done.mean | 187.1 ± 0.4131 | 186.3 ± 0.4304 | 2.57 |
-| pack_done.p90 | 329.2 ± 0.545 | 327.9 ± 0.5675 | 3.13 |
+| pack_done.mean | 186.4 ± 0.4431 | 186.3 ± 0.4304 | 0.19 |
+| pack_done.p90 | 328.1 ± 0.5861 | 327.9 ± 0.5675 | 0.46 |
 | ship_done.count | 300 ± 0 | 300 ± 0 | 0.00 |
-| ship_done.mean | 207.7 ± 0.6806 | 207.4 ± 0.6952 | 0.63 |
-| ship_done.p90 | 361 ± 1.195 | 360.3 ± 1.209 | 0.81 |
-| finish_time | 399.6 ± 1.274 | 399.6 ± 1.279 | 0.05 |
-
-## Finding 1 run: jobshop without explicit initialisation (top differences)
-
-| Metric | waitline | SimPy | t |
-|---|---|---|---|
-| rework_after.count | 22.93 ± 0.7071 | 100.1 ± 1.336 | -100.4 |
-| lathe.wait.count | 635.4 ± 3.13 | 709.2 ± 3.539 | -30.7 |
-| lathe.served | 635.4 ± 3.13 | 709.2 ± 3.539 | -30.7 |
-| mill.wait.count | 641.5 ± 3.178 | 714.8 ± 3.593 | -30.1 |
-| mill.served | 641.5 ± 3.178 | 714.8 ± 3.593 | -30.1 |
-| lathe.utilization | 0.3831 ± 0.002383 | 0.4248 ± 0.002365 | -24.4 |
-| drill.wait.count | 324.8 ± 2.027 | 361.2 ± 2.437 | -22.6 |
-| drill.served | 324.8 ± 2.027 | 361.2 ± 2.437 | -22.6 |
-| mill.utilization | 0.7382 ± 0.005547 | 0.8179 ± 0.005924 | -19.3 |
-| drill.utilization | 0.3252 ± 0.002515 | 0.3604 ± 0.003196 | -17.0 |
+| ship_done.mean | 207.5 ± 0.723 | 207.4 ± 0.6952 | 0.29 |
+| ship_done.p90 | 359.9 ± 1.212 | 360.3 ± 1.209 | -0.42 |
+| finish_time | 399.1 ± 1.265 | 399.6 ± 1.279 | -0.53 |
 
 ## Reproduce
 
 ```
 cargo build --release
 uv venv validation/.venv && uv pip install --python validation/.venv/bin/python simpy numpy scipy
-validation/.venv/bin/python validation/crosscheck.py            # all models, deterministic then statistical, about 90 s
+validation/.venv/bin/python validation/crosscheck.py            # all models, deterministic then statistical, about 5 minutes
 validation/.venv/bin/python validation/crosscheck.py clinic     # one model (tiny, clinic, callcenter, jobshop, warehouse)
 validation/.venv/bin/python validation/crosscheck.py --quick    # 60 replications, smoke test
 ```
 
 Output is printed, and written to `validation/crosscheck_results.json` (all rows of the tables above). Exit status 0 means every deterministic
-variant agrees and every |t| < 3.5. The run also executes `validation/findings/jobshop_no_init.sim` against the twin, which is expected to disagree (finding 1) and does not affect the exit status.
+variant agrees and every |t| < 3.5.
 Seeds: waitline `--seed 20260101`, SimPy `SeedSequence(777)`.
+
+## Defects this cross-check found
+
+Both were found while building these twins, reported, and have since been fixed in the engine; `tests/regress.rs` now covers each (`attributes_start_at_zero_on_reused_slot`, `single_non_done_label_is_reported`).
+
+1. **Attributes were not reset for a new entity (a real bug).** `docs/reference.md` says attributes start at 0, but a new entity inherited the values of an earlier entity that had left. Smallest model
+   (`validation/simpy/fixed/attribute_reuse.sim`): four entities each `record x_at_start = x; set x = x + 1; delay 1`. Documented result 0, 0, 0, 0; the engine gave 0, 1, 2, 3 (mean 1.5). In the job shop, `reworks`
+   (read before ever being set) stayed at 2 after the first two reworks of a replication, so almost no job was reworked afterwards. Against the SimPy twin, `rework_after.count` was 22.9 vs 100.1 (t = -100) and
+   lathe/mill `served` differed by 11% (t = -30), which is how it showed up. `examples/jobshop.sim` carried an explicit `set reworks = 0` as a workaround; that line is gone and the example agrees with the twin
+   without it. Checked with the final binary: the model above records 0, 0, 0, 0.
+2. **Per-label `left` counts were omitted when only one exit was reachable (minor).** `docs/semantics.md` says `left` is reported in total and per `leave` label, but `leave shipped` as the only exit gave no `job.left.shipped`
+   (smallest model: `validation/simpy/fixed/label_one_exit.sim`). Now `S.left.LABEL` is reported whenever the only reachable label is not `done`; with the final binary the model reports `left 3 (shipped 3)`. The twins
+   for `jobshop` and `warehouse` list `shipped` so the metric sets still match key for key.
+
+The models are kept in `validation/simpy/fixed/` (also `jobshop_no_init.sim`, a copy of the old job shop without the workaround). Nothing runs them in `crosscheck.py` any more.

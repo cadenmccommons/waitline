@@ -7,7 +7,6 @@ resource mill 1
 resource drill 1
 
 arrive job every 22.7 {
-  set reworks = 0
   set t = floor(now * 1.37) % 10
   set kind = 1 + (t >= 5) + (t >= 8)
   goto route

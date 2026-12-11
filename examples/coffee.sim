@@ -1,4 +1,5 @@
 # Coffee shop: is a second barista worth it?
+# Try: waitline compare examples/coffee.sim --vary baristas=1,2
 unit min
 let baristas = 1
 

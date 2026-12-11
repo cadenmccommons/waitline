@@ -129,13 +129,6 @@ def main():
         ok &= not diffs and not bad and tmax < 3.5
         results.append(dict(model=name, reps=reps, det_worst=worst, det_diffs=[list(d) for d in diffs],
                             det_metrics=n, rows=[list(r) for r in rows], missing=bad, max_t=tmax))
-    if "jobshop" in names:  # the finding: same model without `set reworks = 0` (see simpy.md)
-        rows, _ = statistical("jobshop", reps_o or (60 if quick else 300), "validation/findings/jobshop_no_init.sim")
-        bad = sorted(rows, key=lambda r: -abs(r[5]))[:5]
-        print("FINDING 1 (expected to disagree), jobshop without explicit init: max |t| %.1f" % abs(bad[0][5]))
-        for r in bad:
-            print(f"   {r[0]}: waitline {r[1]:.4g}, SimPy {r[3]:.4g}, t={r[5]:.1f}")
-        results.append(dict(model="jobshop_no_init", rows=[list(r) for r in rows], max_t=abs(bad[0][5])))
     (ROOT / "validation/crosscheck_results.json").write_text(json.dumps(results, indent=1))
     print("ALL AGREE" if ok else "DISAGREEMENT")
     sys.exit(0 if ok else 1)

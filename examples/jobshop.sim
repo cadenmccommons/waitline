@@ -9,14 +9,17 @@
 #
 # Question it answers: where is the bottleneck, and how much do breakdowns and
 # rework add to the time a job spends in the shop?
+#
+# Try: waitline compare examples/jobshop.sim --vary mills=1,2
+#  (how much of the shop time is the mill queue?)
 unit min
 
 resource lathe 2
-resource mill 1
+let mills = 1
+resource mill mills
 resource drill 1
 
 arrive job every exp(22) {
-  set reworks = 0   # explicit: see validation/simpy.md, finding 1
   branch {
     50% { set kind = 1 }
     30% { set kind = 2 }

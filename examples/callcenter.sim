@@ -10,10 +10,14 @@
 #
 # Question it answers: with this shift pattern, what fraction of calls end
 # resolved, abandoned or busy, and how long is the average wait for an answer?
+#
+# Try: waitline compare examples/callcenter.sim --vary specialists=1,2,3
+#  (do more specialists reduce the callers who give up on them?)
 unit min
 
 resource agent schedule { 0h: 2, 6h: 4, 9h: 9, 13h: 6, 17h: 7, 21h: 2 } repeat 24h
-resource specialist 2
+let specialists = 2
+resource specialist specialists
 
 arrive call rate { 0h: 15 per h, 6h: 40 per h, 9h: 90 per h, 13h: 60 per h, 17h: 75 per h, 21h: 20 per h } repeat 24h {
   if queue(agent) >= 8 { leave busy_signal }

@@ -3,7 +3,7 @@ from math import floor
 
 from wlkit import Model
 
-LABELS = {"order": (), "rush": ()}
+LABELS = {"order": ("shipped",), "rush": ()}
 
 
 def replicate(seed, det=False):

@@ -2,36 +2,30 @@
 deterministic: 26 metrics, worst relative difference 0.00e+00, 0 over 1e-9
 == clinic
 deterministic: 81 metrics, worst relative difference 6.52e-16, 0 over 1e-9
-statistical: 44 metrics, 1000 reps, max |t| 2.00
-   top ambulance.left t=2.00
-   top ambulance.left.admitted t=2.00
-   top ambulance.time_in_system.count t=2.00
-   top wait_minor.mean t=1.64
+statistical: 44 metrics, 1000 reps, max |t| 2.36
+   top doctor.wait.count t=2.36
+   top doctor.served t=2.36
+   top ambulance.left t=2.23
+   top ambulance.left.admitted t=2.23
 == callcenter
 deterministic: 62 metrics, worst relative difference 2.57e-15, 0 over 1e-9
-statistical: 35 metrics, 1000 reps, max |t| 2.46
-   top call.wip t=2.46
-   top call.left t=2.14
-   top call.time_in_system.count t=2.14
-   top call.arrived t=2.13
+statistical: 35 metrics, 1000 reps, max |t| 3.12
+   top agent.utilization t=3.12
+   top call.left t=2.25
+   top call.time_in_system.count t=2.25
+   top call.arrived t=2.22
 == jobshop
-deterministic: 103 metrics, worst relative difference 9.98e-15, 0 over 1e-9
-statistical: 55 metrics, 1000 reps, max |t| 2.07
-   top rework_after.p90 t=-2.07
-   top lathe_breakdown.in_system_at_end t=1.97
-   top rework_after.mean t=-1.60
-   top job.time_in_system.mean t=-1.47
+deterministic: 104 metrics, worst relative difference 9.98e-15, 0 over 1e-9
+statistical: 56 metrics, 1000 reps, max |t| 2.40
+   top drill_breakdown.time_in_system.p90 t=-2.40
+   top drill.wait.count t=2.35
+   top drill.served t=2.35
+   top drill_breakdown.time_in_system.mean t=-2.08
 == warehouse
-deterministic: 88 metrics, worst relative difference 6.53e-16, 0 over 1e-9
-statistical: 45 metrics, 1000 reps, max |t| 3.41
-   top picker.wait.p90 t=3.41
-   top pick_done.p90 t=3.37
-   top pick_done.mean t=3.27
-   top picker.wait.mean t=3.25
-FINDING 1 (expected to disagree), jobshop without explicit init: max |t| 100.4
-   rework_after.count: waitline 22.93, SimPy 100.1, t=-100.4
-   lathe.wait.count: waitline 635.4, SimPy 709.2, t=-30.7
-   lathe.served: waitline 635.4, SimPy 709.2, t=-30.7
-   mill.wait.count: waitline 641.5, SimPy 714.8, t=-30.1
-   mill.served: waitline 641.5, SimPy 714.8, t=-30.1
+deterministic: 89 metrics, worst relative difference 6.53e-16, 0 over 1e-9
+statistical: 46 metrics, 1000 reps, max |t| 2.41
+   top packer.wait.mean t=-2.41
+   top packer.queue_length.avg t=-1.77
+   top packer.wait.p90 t=-1.73
+   top picker.queue_length.avg t=1.38
 ALL AGREE

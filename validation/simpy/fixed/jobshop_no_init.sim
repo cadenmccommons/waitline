@@ -1,4 +1,4 @@
-# examples/jobshop.sim without the explicit `set reworks = 0` (relies on 'attributes start at 0').
+# Historical: the jobshop example as it was when it needed `set reworks = 0` (an older copy). Now identical in behaviour to examples/jobshop.sim.
 # Job shop with three machine groups, three job types with different routes,
 # random breakdowns, and a rework loop after inspection.
 #

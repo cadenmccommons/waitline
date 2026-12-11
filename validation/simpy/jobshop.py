@@ -5,7 +5,7 @@ from math import floor
 
 from wlkit import Model
 
-LABELS = {"job": (), "lathe_breakdown": (), "mill_breakdown": (), "drill_breakdown": ()}
+LABELS = {"job": ("shipped",), "lathe_breakdown": (), "mill_breakdown": (), "drill_breakdown": ()}
 LENGTH, WARMUP = 14400.0, 1440.0
 
 
@@ -44,7 +44,6 @@ def replicate(seed, det=False):
         m.leave(e, "shipped")
 
     def job(e):
-        e["reworks"] = 0
         if det:
             e["t"] = floor(env.now * 1.37) % 10
             e["kind"] = 1 + (e["t"] >= 5) + (e["t"] >= 8)

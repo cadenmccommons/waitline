@@ -1,0 +1,7 @@
+# Same M/M/1 as mm1.sim, one long replication (about 7 million customers, over 20 million events).
+unit min
+arrive customer every exp(1 / 0.9) {
+  use server for exp(1)
+}
+resource server 1
+run 8000000 reps 1

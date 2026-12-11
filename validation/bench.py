@@ -22,6 +22,7 @@ WL = ROOT / "target/release/waitline"
 PY_FULL = V / ".venv/bin/python"
 PY_MIN = V / "bench_env/.venv/bin/python"  # simpy only
 MM1_REPS, MM1_LEN, CLINIC_REPS = 400, 5000, 300
+LONG_LEN = 8_000_000  # one replication, see validation/bench/mm1_long.sim
 BEST_OF = 3
 
 
@@ -125,11 +126,33 @@ def main():
         "Python installation the venv uses": du(interp),
         "venv with simpy numpy scipy (the twins)": du(V / ".venv"),
     }
-    json.dump(dict(R=R, cold=cold, mem=mem, sizes=sizes, interp=str(interp)), open(V / "bench_results.json", "w"), indent=1)
-    write_md(R, cold, mem, sizes, interp)
+    # long single-thread run: one replication, enough events that start-up is negligible
+    long_sim = V / "bench/mm1_long.sim"
+    tl, out = wall([WL, "run", long_sim, "--json", "--threads", 1])
+    d = json.loads(out)
+    wl_ev = d["events"]
+    arr = d["metrics"]["customer.arrived"]["mean"]
+    t0 = time.perf_counter()
+    arr_sp = subprocess.run([str(PY_MIN), str(V / "bench/mm1.py"), "1", str(LONG_LEN)], capture_output=True, text=True, check=True).stdout
+    tsp = time.perf_counter() - t0
+    sys.path.insert(0, str(V / "bench"))
+    import simpy.core
+    import mm1
+    n = [0]
+    orig = simpy.core.Environment.step
+    def step(self):
+        n[0] += 1
+        return orig(self)
+    simpy.core.Environment.step = step
+    mm1.replicate(1, LONG_LEN)
+    simpy.core.Environment.step = orig
+    LONG = dict(length=LONG_LEN, wl_time=tl, wl_events=wl_ev, arrivals=arr, sp_time=tsp, sp_steps=n[0], sp_out=arr_sp.strip())
+    print(LONG, flush=True)
+    json.dump(dict(R=R, LONG=LONG, cold=cold, mem=mem, sizes=sizes, interp=str(interp)), open(V / "bench_results.json", "w"), indent=1)
+    write_md(R, cold, mem, sizes, interp, LONG)
 
 
-def write_md(R, cold, mem, sizes, interp):
+def write_md(R, cold, mem, sizes, interp, LONG):
     c = cpu()
     nproc = os.cpu_count()
     L = []
@@ -152,6 +175,14 @@ def write_md(R, cold, mem, sizes, interp):
         L.append(f"| {name} | {r['arrivals']:.3g} | {r['arrivals'] / r['wl1']:.3g} | {r['arrivals'] / r['sp']:.3g} | "
                  f"{r['wl_events'] / r['wl1']:.3g} | {r['simpy_steps'] / r['sp']:.3g} |")
     L.append("")
+    L.append("### Long run: start-up noise removed\n")
+    L.append(f"One M/M/1 replication of {LONG['length']:,} time units (`validation/bench/mm1_long.sim`, `validation/bench/mm1.py 1 {LONG['length']}`), "
+             "waitline on one thread, SimPy in one process, wall time of a single run including start-up (which is now under 0.01% of either figure).\n")
+    L.append("| Tool | Wall time | Customers | Events | Events/s | Customers/s |")
+    L.append("|---|---|---|---|---|---|")
+    L.append(f"| waitline (1 thread) | {LONG['wl_time']:.2f} s | {LONG['arrivals']:.3g} | {LONG['wl_events']:.3g} | {LONG['wl_events'] / LONG['wl_time']:.3g} | {LONG['arrivals'] / LONG['wl_time']:.3g} |")
+    L.append(f"| SimPy | {LONG['sp_time']:.2f} s | {LONG['arrivals']:.3g} (same model; SimPy draws its own stream) | {LONG['sp_steps']:.3g} (`Environment.step` calls) | {LONG['sp_steps'] / LONG['sp_time']:.3g} | {LONG['arrivals'] / LONG['sp_time']:.3g} |")
+    L.append(f"\nWall-time ratio SimPy / waitline: {LONG['sp_time'] / LONG['wl_time']:.0f}x. Events are different units in the two tools (SimPy also schedules process start-up, request and process-end events), so compare the wall time and customers/s, not events/s across tools.\n")
     L.append("Arrivals are entities created (for the clinic, only those in the measured window after the 24 h warm-up, "
              "so it understates the work on both sides equally). waitline's `events` counter and SimPy's `Environment.step` "
              "count are different units (SimPy also schedules process start-up, request and process-end events), so events/s "
@@ -199,11 +230,11 @@ du -sb target/release/waitline validation/bench_env/.venv {interp}
     b = len((V / "bench/mm1.py").read_text().splitlines())
     L.append("""- M/M/1: the SimPy side is the idiomatic minimal program (`simpy.Resource`, stdlib `random`, no statistics beyond a wait total), which is the fastest reasonable SimPy. waitline computes its full report (percentiles, confidence intervals, time-averages) for the same run, so the comparison favours SimPy slightly.
 - clinic.sim: the SimPy side is the validation twin (`validation/simpy/clinic.py`): a custom resource with priority queue, schedule and integrals, numpy random draws, and the same statistics as waitline. A hand-tuned SimPy clinic could be faster; this one is the one that was shown to agree with waitline.
-- Nothing measured here favours SimPy on speed, size, start-up or memory. The like-for-like speed figure is the single-thread ratio; the default-thread ratio also uses all cores, and the shorter runs (clinic at default threads is a few milliseconds) are close to process start-up noise. Per-entity cost on the clinic is higher in SimPy partly because the twin does a full statistics pass; the M/M/1 case is the fairer pair (SimPy side does almost no bookkeeping).
+- Nothing measured here favours SimPy on speed, size, start-up or memory. The like-for-like speed figure is the single-thread ratio; the default-thread ratio uses all {n} cores of this machine while SimPy is a single process on one core, so it is not like-for-like, and the shorter runs (clinic at default threads is a few milliseconds) are close to process start-up noise (the long-run table above removes that). Per-entity cost on the clinic is higher in SimPy partly because the twin does a full statistics pass; the M/M/1 case is the fairer pair (SimPy side does almost no bookkeeping).
 - SimPy is a general Python library: the comparison says nothing about what waitline cannot express (arbitrary Python logic, custom resources, interactive processes), only about the models it can.
 - Peak memory is for the M/M/1 case only (maximum resident set size from `/usr/bin/time -v`).
 - Model source size for M/M/1: `mm1.sim` is {a} lines, `mm1.py` is {b} lines.
-""".format(a=a, b=b))
+""".format(a=a, b=b, n=nproc))
     (V / "bench.md").write_text("\n".join(L))
     print("\n".join(L))
 
